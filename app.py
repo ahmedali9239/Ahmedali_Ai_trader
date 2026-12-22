@@ -10,6 +10,7 @@ NAMES = ("AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GB
          "GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY").split()
 COLORS = {"UP": "#2ee59d", "DOWN": "#ff5c72", "WAIT": "#e8c466"}
 HISTORY = "history.json"
+STRATS = ["Reversal", "Breakout", "Trend"]
 
 st.markdown("""<style>
 .block-container{padding-top:3.5rem}
@@ -57,15 +58,29 @@ def votes(c):
                       "MACD": macd - ema(macd, 9), "Candle": x - c.Open})
     return (v > 0).astype(int) - (v < 0).astype(int)
 
-def signals(c):
-    s = votes(c).sum(axis=1)
+def signals(c, name=None):
+    name = name or st.session_state.get("strat", "Reversal")
+    x = c.Close
     out = pd.Series("WAIT", index=c.index)
-    out[s >= cfg["need"]] = "UP"
-    out[s <= -cfg["need"]] = "DOWN"
+    if name == "Reversal":
+        mid, sd = x.rolling(20).mean(), x.rolling(20).std()
+        d = x.diff()
+        up = d.clip(lower=0).ewm(alpha=1 / 7, adjust=False).mean()
+        dn = (-d.clip(upper=0)).ewm(alpha=1 / 7, adjust=False).mean()
+        rsi = 100 - 100 / (1 + up / dn)
+        out[(x < mid - 2 * sd) & (rsi < 30)] = "UP"
+        out[(x > mid + 2 * sd) & (rsi > 70)] = "DOWN"
+    elif name == "Breakout":
+        out[x > c.High.rolling(20).max().shift(1)] = "UP"
+        out[x < c.Low.rolling(20).min().shift(1)] = "DOWN"
+    else:
+        score = votes(c).sum(axis=1)
+        out[score >= cfg["need"]] = "UP"
+        out[score <= -cfg["need"]] = "DOWN"
     return out
 
-def backtest(c, m):
-    prev = signals(c).shift(1)
+def backtest(c, m, name=None):
+    prev = signals(c, name).shift(1)
     move = c.Close - c.Open
     ok = prev.isin(["UP", "DOWN"]) & c.index.to_series().diff().eq(pd.Timedelta(minutes=m))
     ok.iloc[-1] = False
@@ -122,12 +137,13 @@ def live(pair, m):
     c = candles(d, m)
     nxt = now.floor(f"{m}min") + pd.Timedelta(minutes=m)
     left = int((nxt - now).total_seconds())
-    key = (pair, m, nxt)
+    strat = st.session_state.get("strat", "Reversal")
+    key = (pair, m, strat, nxt)
     if left <= cfg["lead"] and key not in locks:
         locks[key] = signals(c).iloc[-1]
         if locks[key] != "WAIT":
-            save_history(read_history() + [dict(pair=pair, mins=m, start=nxt.isoformat(), signal=locks[key], result="pending")])
-    cur = (pair, m, now.floor(f"{m}min"))
+            save_history(read_history() + [dict(pair=pair, strat=strat, mins=m, start=nxt.isoformat(), signal=locks[key], result="pending")])
+    cur = (pair, m, strat, now.floor(f"{m}min"))
     if key in locks:
         sig, note = locks[key], f"Entry {nxt.tz_convert(TZ):%H:%M:%S} par, {left} sec baqi"
     else:
@@ -138,10 +154,13 @@ def live(pair, m):
     card(f"<b>{pair} | {m} min</b><div class='big' style='color:{COLORS[sig]}'>{sig}</div>{note}")
     if "SIDEWAYS" not in (t, slow) and t != slow:
         card("⚠️ Market shift ho sakti hai: dono trend alag hain.")
-    rate, n = backtest(c.iloc[:-1], m)
     need = 10000 / (100 + cfg["payout"])
-    color = COLORS["UP" if rate > need else "DOWN"]
-    card(f"<span style='color:{color}'>Past test: {rate:.1f}% jeet ({n} signals). Zaroorat {need:.1f}%.</span>")
+    lines = []
+    for name in STRATS:
+        rate, n = backtest(c.iloc[:-1], m, name)
+        color = COLORS["UP" if rate > need else "DOWN"]
+        lines.append(f"{name}: <span style='color:{color}'>{rate:.1f}%</span> ({n} signals)")
+    card("<b>Past test</b><br>" + "<br>".join(lines) + f"<br>Zaroorat: {need:.1f}%")
     v = votes(c).iloc[-1]
     st.caption("Abhi (final nahi): " + ", ".join(f"{k} {'up' if x > 0 else 'down' if x < 0 else 'flat'}" for k, x in v.items()))
     if st.session_state.get("chart"):
@@ -164,6 +183,7 @@ page = pick("Menu", ["Trade", "Best Pairs", "History", "Settings"], "page", "Tra
 if page == "Trade":
     pair = pick("Pair", NAMES, "pair", "EUR/USD")
     mins = pick("Trade time (min)", [1, 2, 3, 5], "mins", 5)
+    pick("Strategy", STRATS, "strat", "Reversal")
     auto = st.toggle("Har 5 sec auto update", value=True)
     st.toggle("Chart dikhao", key="chart")
     if st.button("Get signal", type="primary"):
@@ -199,7 +219,7 @@ elif page == "History":
     c3.metric("Win rate", f"{100 * w / (w + l):.0f}%" if w + l else "-")
     if rows:
         st.dataframe([{"Time": f"{pd.Timestamp(r['start']).tz_convert(TZ):%d-%m %H:%M}", "Pair": r["pair"],
-                       "Min": r["mins"], "Signal": r["signal"], "Result": r["result"]} for r in rows[::-1]], hide_index=True)
+                       "Min": r["mins"], "Strategy": r.get("strat", "Trend"), "Signal": r["signal"], "Result": r["result"]} for r in rows[::-1]], hide_index=True)
     else:
         card("Abhi koi signal save nahi hua.")
 else:
