@@ -1,162 +1,610 @@
-"""Single-file FX signal research dashboard. No broker orders."""
+"""Ahmed AI Trader V6 — market-analysis and research dashboard.
+
+No broker login, no order execution, and no guaranteed-return claims.
+Yahoo data is spot-FX reference data and is NOT Quotex/OTC pricing.
+For Quotex-specific testing, import a 1-minute candle CSV exported from the
+actual price source you use, then compare it with the broker chart.
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, Tuple
+
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
-import plotly.graph_objects as go
 
-st.set_page_config(page_title='Ahmed AI Trader', page_icon='📈', layout='wide')
-TZ='Asia/Karachi'
-PAIRS='AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GBP EUR/JPY EUR/USD GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY'.split()
-st.markdown('''<style>
-.stApp {background:linear-gradient(155deg,#111e2b,#090f18 60%);color:#e8edf4}
-.block-container {max-width:1050px;padding-top:2rem;padding-bottom:2rem}
-.brand {text-align:center;color:#f4d27a;letter-spacing:4px;font-weight:800;font-size:clamp(22px,5vw,36px)}
-.sub {text-align:center;color:#a9b6c8;font-size:12px;letter-spacing:2px;margin-bottom:20px}
-.panel {background:#151e2b;border:1px solid #344052;border-radius:20px;padding:20px;margin:12px 0}
-.hero {text-align:center;background:linear-gradient(145deg,#202b39,#111a25);border:1px solid #596071;border-radius:24px;padding:22px;margin:12px 0}
-.signal {font-size:clamp(38px,9vw,72px);font-weight:850;line-height:1.3}
-.muted {color:#aab7c8;font-size:13px} .gold {color:#f4d27a}
-.stButton button {border-radius:12px;min-height:42px;font-weight:650;border-color:#354459}
-.stButton button[kind="primary"] {background:#f4d27a;color:#111827;border-color:#f4d27a}
-@media(max-width:600px){.block-container{padding-left:.8rem;padding-right:.8rem}.panel,.hero{padding:13px}}
-</style>''',unsafe_allow_html=True)
+try:
+    from streamlit_autorefresh import st_autorefresh
+except Exception:  # graceful fallback if the optional refresh package is unavailable
+    st_autorefresh = None
 
-def choose(key, options, default, n):
-    if key not in st.session_state: st.session_state[key]=default
-    cols=st.columns(n)
-    for j,opt in enumerate(options):
-        with cols[j%n]:
-            if st.button(str(opt),key=f'{key}_btn_{opt}',type='primary' if st.session_state[key]==opt else 'secondary',use_container_width=True):
-                st.session_state[key]=opt
+# ---------------------------- Page and styling ----------------------------
+st.set_page_config(page_title="Ahmed AI Trader V6", page_icon="📈", layout="wide")
+TZ = "Asia/Karachi"
+PAIRS = "AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GBP EUR/JPY EUR/USD GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY".split()
+EXPIRIES = [1, 2, 3, 5]
+STRATEGIES = ["Smart", "Trend", "Momentum", "Breakout", "Reversal"]
+
+st.markdown("""
+<style>
+:root { color-scheme: dark; }
+.stApp { background: radial-gradient(circle at 50% -15%, #243449 0, #101925 42%, #080e16 100%); color: #edf2f8; }
+.block-container { max-width: 1120px; padding-top: 1.1rem; padding-bottom: 2rem; }
+.brand { text-align:center; color:#f6d77f; letter-spacing:4px; font-weight:900; font-size:clamp(23px,5vw,36px); margin-top:4px; }
+.subbrand { text-align:center; color:#9aabc0; letter-spacing:2px; font-size:11px; margin:2px 0 18px; }
+.section-label { color:#aebbd0; font-size:12px; letter-spacing:2px; font-weight:800; margin:14px 0 7px; }
+.panel { background:rgba(23,33,47,.92); border:1px solid #344358; border-radius:19px; padding:16px; }
+.hero { background:linear-gradient(145deg,#202d3e,#111a27); border:1px solid #596779; border-radius:24px; padding:20px; text-align:center; margin:8px 0 13px; }
+.hero-word { font-size:clamp(38px,8vw,66px); font-weight:900; line-height:1.12; margin:8px 0; }
+.muted { color:#aab8ca; font-size:13px; }
+.stButton button { border-radius:12px; min-height:42px; font-weight:700; border:1px solid #35465b; background:#182332; color:#eaf0f8; }
+.stButton button[kind="primary"] { background:linear-gradient(110deg,#f7df8b,#e9b94e); color:#111827; border-color:#f1ce70; }
+.stProgress > div > div > div > div { background:#e9c466; }
+[data-testid="stMetric"] { background:#141e2b; border:1px solid #334257; border-radius:15px; padding:11px; }
+[data-testid="stDataFrame"] { border:1px solid #334257; border-radius:12px; }
+@media(max-width:650px) { .block-container{padding-left:.65rem;padding-right:.65rem}.panel,.hero{padding:12px}.subbrand{font-size:10px} }
+</style>
+<div class="brand">AHMED AI TRADER</div>
+<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V6</div>
+""", unsafe_allow_html=True)
+
+# ------------------------------- UI helpers -------------------------------
+def button_picker(key: str, options, default, columns: int):
+    if key not in st.session_state or st.session_state[key] not in options:
+        st.session_state[key] = default
+    selected = st.session_state[key]
+    cols = st.columns(columns)
+    for idx, option in enumerate(options):
+        with cols[idx % columns]:
+            if st.button(
+                str(option), key=f"pick_{key}_{str(option).replace('/', '_').replace(' ', '_')}",
+                type="primary" if selected == option else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state[key] = option
                 st.rerun()
     return st.session_state[key]
 
-@st.cache_data(ttl=20,show_spinner=False,max_entries=30)
-def fetch(pair):
-    d=yf.Ticker(pair.replace('/','')+'=X').history(period='5d',interval='1m',auto_adjust=False,actions=False,timeout=15)
-    if d is None or d.empty: raise ValueError('Yahoo returned no data; market closed or feed unavailable.')
-    d=d[['Open','High','Low','Close']].apply(pd.to_numeric,errors='coerce').dropna()
-    d.index=pd.to_datetime(d.index,utc=True)
-    return d[~d.index.duplicated(keep='last')].sort_index()
 
-def closed(d):
-    return d[d.index+pd.Timedelta(minutes=1)<=pd.Timestamp.now(tz='UTC')]
+def section(label: str):
+    st.markdown(f'<div class="section-label">{label}</div>', unsafe_allow_html=True)
 
-def bars(d,m):
-    g=d.resample(f'{m}min',origin='start_day')
-    c=g.agg({'Open':'first','High':'max','Low':'min','Close':'last'})
-    return c[g.Close.count()==m].dropna()
 
-def indicators(c):
-    x=c.Close
-    fast=x.ewm(span=9,adjust=False,min_periods=9).mean()
-    slow=x.ewm(span=21,adjust=False,min_periods=21).mean()
-    delta=x.diff(); gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-    rsi=(100-100/(1+gain/loss)).mask((loss==0)&(gain>0),100).mask((loss==0)&(gain==0),50)
-    macd=x.ewm(span=12,adjust=False,min_periods=12).mean()-x.ewm(span=26,adjust=False,min_periods=26).mean()
-    hist=macd-macd.ewm(span=9,adjust=False,min_periods=9).mean()
-    return pd.DataFrame({'ema':np.sign(fast-slow),'rsi':rsi,'macd':np.sign(hist),'fast':fast,'slow':slow},index=c.index)
+def to_utc_index(index) -> pd.DatetimeIndex:
+    idx = pd.DatetimeIndex(pd.to_datetime(index))
+    if idx.tz is None:
+        return idx.tz_localize("UTC")
+    return idx.tz_convert("UTC")
 
-def signals(c,mode):
-    i=indicators(c); x=c.Close
-    trend=np.where((i.ema>0)&(i.macd>0)&(x>i.fast),1,np.where((i.ema<0)&(i.macd<0)&(x<i.fast),-1,0))
-    if mode=='Trend': return pd.Series(trend,index=c.index),i
-    if mode=='Reversal':
-        mid=x.rolling(20).mean(); sd=x.rolling(20).std()
-        s=np.where((i.rsi<30)&(x<mid-2*sd),1,np.where((i.rsi>70)&(x>mid+2*sd),-1,0))
+
+def clean_ohlc(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        raise ValueError("Price feed returned no candles.")
+    data = frame.copy()
+    # Flatten yfinance MultiIndex columns if a provider version returns them.
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = [c[0] if isinstance(c, tuple) else c for c in data.columns]
+    data.columns = [str(c).strip().title() for c in data.columns]
+    required = ["Open", "High", "Low", "Close"]
+    missing = [c for c in required if c not in data.columns]
+    if missing:
+        raise ValueError("Missing OHLC columns: " + ", ".join(missing))
+    data = data[required].apply(pd.to_numeric, errors="coerce").dropna()
+    data.index = to_utc_index(data.index)
+    data = data[~data.index.duplicated(keep="last")].sort_index()
+    # Keep minute-aligned rows only; do not fabricate missing candles.
+    data = data[data.index == data.index.floor("min")]
+    if data.empty:
+        raise ValueError("No valid minute-aligned OHLC candles were found.")
+    return data
+
+
+@st.cache_data(ttl=25, show_spinner=False, max_entries=50)
+def fetch_spot(pair: str) -> pd.DataFrame:
+    """Yahoo 1-minute spot FX reference feed; it is not Quotex or OTC data."""
+    ticker = pair.replace("/", "") + "=X"
+    raw = yf.Ticker(ticker).history(
+        period="7d", interval="1m", auto_adjust=False, actions=False,
+        prepost=False, timeout=20,
+    )
+    return clean_ohlc(raw)
+
+
+def closed_minutes(data: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.DataFrame:
+    now = now or pd.Timestamp.now(tz="UTC")
+    return data[data.index + pd.Timedelta(minutes=1) <= now]
+
+
+def make_bars(data: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    """Aggregate only complete groups containing exactly `minutes` 1m bars."""
+    rule = f"{minutes}min"
+    grouped = data.resample(rule, origin="epoch", label="left", closed="left")
+    bars = grouped.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+    count = grouped["Close"].count()
+    bars = bars[count == minutes].dropna()
+    return bars
+
+
+# ------------------------------ Indicators --------------------------------
+def ema(series: pd.Series, n: int) -> pd.Series:
+    return series.ewm(span=n, adjust=False, min_periods=n).mean()
+
+
+def wilder(series: pd.Series, n: int = 14) -> pd.Series:
+    return series.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+
+
+def indicator_frame(candles: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    x, h, lo, op = candles.Close, candles.High, candles.Low, candles.Open
+    e9, e21, e50 = ema(x, 9), ema(x, 21), ema(x, 50)
+
+    delta = x.diff()
+    gain = wilder(delta.clip(lower=0), 14)
+    loss = wilder((-delta).clip(lower=0), 14)
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100)
+    rsi = rsi.mask((loss == 0) & (gain == 0), 50)
+
+    prev_close = x.shift(1)
+    tr = pd.concat([(h - lo), (h - prev_close).abs(), (lo - prev_close).abs()], axis=1).max(axis=1)
+    atr = wilder(tr, 14)
+    atr_pct = atr / x.abs().replace(0, np.nan)
+    vol_floor = atr_pct.rolling(200, min_periods=80).quantile(0.15)
+    vol_ceiling = atr_pct.rolling(200, min_periods=80).quantile(0.90)
+    vol_ok = (atr_pct >= vol_floor) & (atr_pct <= vol_ceiling)
+    up_move = h.diff()
+    down_move = -lo.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    plus_di = 100 * wilder(plus_dm, 14) / atr.replace(0, np.nan)
+    minus_di = 100 * wilder(minus_dm, 14) / atr.replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    adx = wilder(dx, 14)
+
+    macd_line = ema(x, 12) - ema(x, 26)
+    macd_hist = macd_line - ema(macd_line, 9)
+    bb_mid = x.rolling(20, min_periods=20).mean()
+    bb_std = x.rolling(20, min_periods=20).std(ddof=0)
+    bb_hi, bb_lo = bb_mid + 2 * bb_std, bb_mid - 2 * bb_std
+    range_hi = h.rolling(20, min_periods=20).max().shift(1)
+    range_lo = lo.rolling(20, min_periods=20).min().shift(1)
+
+    # A higher timeframe is 5x the selected expiry. Only closed higher-TF bars count.
+    higher_minutes = minutes * 5
+    higher_group = candles.resample(
+        f"{higher_minutes}min", origin="epoch", label="left", closed="left"
+    )
+    higher = higher_group.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+    higher_count = higher_group["Close"].count()
+    higher = higher[higher_count == 5].dropna()
+    htf_bias = pd.Series(dtype=float)
+    if len(higher) >= 22:
+        htf_ema_fast, htf_ema_slow = ema(higher.Close, 9), ema(higher.Close, 21)
+        htf_close_times = higher.index + pd.Timedelta(minutes=higher_minutes)
+        htf_raw = pd.Series(np.sign(htf_ema_fast - htf_ema_slow).values, index=htf_close_times)
+        candle_close_times = candles.index + pd.Timedelta(minutes=minutes)
+        htf_bias = htf_raw.reindex(candle_close_times, method="ffill")
+        htf_bias.index = candles.index
     else:
-        s=np.where(x>c.High.rolling(20).max().shift(1),1,np.where(x<c.Low.rolling(20).min().shift(1),-1,0))
-    return pd.Series(s,index=c.index),i
+        htf_bias = pd.Series(0.0, index=candles.index)
+    htf_bias = htf_bias.reindex(candles.index).fillna(0)
 
-def test(c,s,m,payout):
-    # Next full candle open to close; skip gaps. No execution costs or broker quotes.
-    nxt=c.shift(-1); valid=(s!=0)&(c.index.to_series().shift(-1)-c.index.to_series()==pd.Timedelta(minutes=m))
-    move=(nxt.Close-nxt.Open)*s
-    move=move[valid & move.notna()]
-    w=int((move>0).sum()); l=int((move<0).sum()); draws=int((move==0).sum())
-    pnl=pd.Series(np.where(move>0,payout/100,np.where(move<0,-1.,0.)),index=move.index)
-    n=w+l
-    return w,l,draws,pnl,(100*w/n if n else None)
+    # Weighted directional scores are indicator agreement, never win probabilities.
+    up = (
+        (e9 > e21).astype(int) * 18
+        + (e21 > e50).astype(int) * 12
+        + (x > e9).astype(int) * 8
+        + (macd_hist > 0).astype(int) * 10
+        + ((rsi >= 50) & (rsi < 69)).astype(int) * 8
+        + (adx >= 18).astype(int) * 8
+        + (htf_bias > 0).astype(int) * 16
+        + (x > range_hi).astype(int) * 15
+    )
+    down = (
+        (e9 < e21).astype(int) * 18
+        + (e21 < e50).astype(int) * 12
+        + (x < e9).astype(int) * 8
+        + (macd_hist < 0).astype(int) * 10
+        + ((rsi <= 50) & (rsi > 31)).astype(int) * 8
+        + (adx >= 18).astype(int) * 8
+        + (htf_bias < 0).astype(int) * 16
+        + (x < range_lo).astype(int) * 15
+    )
 
-def direction(c):
-    """Closed-candle directional bias, not a probability or an order."""
-    i=indicators(c); x=c.Close
-    r=i.rsi.iloc[-1]; f=i.fast.iloc[-1]; slow=i.slow.iloc[-1]
-    h=i.macd.iloc[-1]; last=x.iloc[-1]
-    if not np.isfinite([r,f,slow,h,last]).all(): return 0,0,[]
-    votes=[int(np.sign(f-slow)),int(np.sign(last-f)),int(np.sign(h)),int(np.sign(r-50))]
-    score=sum(votes)
-    return int(np.sign(score)), abs(score)*25, votes
+    reversal_up = ((rsi < 34) & (x < bb_lo) & (x > op)) | ((x.shift(1) < bb_lo.shift(1)) & (x > bb_lo) & (x > op))
+    reversal_down = ((rsi > 66) & (x > bb_hi) & (x < op)) | ((x.shift(1) > bb_hi.shift(1)) & (x < bb_hi) & (x < op))
+    up = (up + reversal_up.astype(int) * 16).clip(upper=100)
+    down = (down + reversal_down.astype(int) * 16).clip(upper=100)
 
-st.markdown('<div class="brand">AHMED AI TRADER</div><div class="sub">FOREX SIGNAL TERMINAL · RESEARCH</div>',unsafe_allow_html=True)
-page=choose('page',['Signal','Backtest','Scanner'], 'Signal',3)
-st.markdown('**PAIR**')
-pair=choose('pair',PAIRS,'EUR/USD',3)
-st.markdown('**EXPIRY · MINUTES**')
-m=choose('expiry',[1,2,3,5],1,4)
-st.markdown('**STRATEGY**')
-mode=choose('mode',['Trend','Reversal','Breakout'],'Trend',3)
-payout=st.sidebar.number_input('Assumed payout (%)',min_value=50,max_value=95,value=80)
-st.sidebar.caption('Break-even (excluding draws): %.2f%%'%(10000/(100+payout)))
-st.sidebar.warning('No broker connection. Yahoo quotes may be delayed. No guaranteed profits.')
+    result = pd.DataFrame({
+        "ema9": e9, "ema21": e21, "ema50": e50, "rsi": rsi,
+        "atr": atr, "atr_pct": atr_pct, "vol_ok": vol_ok, "adx": adx, "macd_hist": macd_hist,
+        "bb_high": bb_hi, "bb_low": bb_lo, "range_high": range_hi,
+        "range_low": range_lo, "htf_bias": htf_bias,
+        "up_score": up, "down_score": down,
+    }, index=candles.index)
+    return result
 
-def display_signal():
+
+def build_signals(candles: pd.DataFrame, minutes: int) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    f = indicator_frame(candles, minutes)
+    x = candles.Close
+    op, high, low = candles.Open, candles.High, candles.Low
+
+    # Event-based rules: a trend state alone is not an entry. Require a pullback
+    # reclaim, a fresh breakout, a momentum cross, or a confirmed band rejection.
+    htf_up = f.htf_bias > 0
+    htf_down = f.htf_bias < 0
+
+    trend_up = (
+        (f.ema9 > f.ema21) & (f.ema21 > f.ema50) & htf_up
+        & (f.adx >= 18) & f.vol_ok & (low <= f.ema9) & (x > f.ema9)
+        & (f.macd_hist > 0) & f.rsi.between(48, 69)
+    )
+    trend_down = (
+        (f.ema9 < f.ema21) & (f.ema21 < f.ema50) & htf_down
+        & (f.adx >= 18) & f.vol_ok & (high >= f.ema9) & (x < f.ema9)
+        & (f.macd_hist < 0) & f.rsi.between(31, 52)
+    )
+
+    breakout_up = (
+        (x > f.range_high) & (x.shift(1) <= f.range_high.shift(1))
+        & (f.adx >= 18) & f.vol_ok & (f.macd_hist > 0) & (f.htf_bias >= 0)
+    )
+    breakout_down = (
+        (x < f.range_low) & (x.shift(1) >= f.range_low.shift(1))
+        & (f.adx >= 18) & f.vol_ok & (f.macd_hist < 0) & (f.htf_bias <= 0)
+    )
+
+    momentum_up = (
+        (f.macd_hist > 0) & (f.macd_hist.shift(1) <= 0)
+        & (f.ema9 > f.ema21) & (f.htf_bias >= 0) & (f.adx >= 16) & f.vol_ok
+    )
+    momentum_down = (
+        (f.macd_hist < 0) & (f.macd_hist.shift(1) >= 0)
+        & (f.ema9 < f.ema21) & (f.htf_bias <= 0) & (f.adx >= 16) & f.vol_ok
+    )
+
+    reversal_up = (
+        (x.shift(1) < f.bb_low.shift(1)) & (x > f.bb_low)
+        & (x > op) & (f.rsi < 45) & (f.adx < 23) & f.vol_ok
+    )
+    reversal_down = (
+        (x.shift(1) > f.bb_high.shift(1)) & (x < f.bb_high)
+        & (x < op) & (f.rsi > 55) & (f.adx < 23) & f.vol_ok
+    )
+
+    # Smart mode favours trend continuation in trends and reversion in ranges.
+    # It does not fire on every candle merely because EMAs remain aligned.
+    smart_up = trend_up | breakout_up | (momentum_up & (f.up_score >= 58)) | (reversal_up & (f.adx < 18))
+    smart_down = trend_down | breakout_down | (momentum_down & (f.down_score >= 58)) | (reversal_down & (f.adx < 18))
+
+    out = pd.DataFrame({
+        "Smart": np.where(smart_up & ~smart_down, 1, np.where(smart_down & ~smart_up, -1, 0)),
+        "Trend": np.where(trend_up, 1, np.where(trend_down, -1, 0)),
+        "Momentum": np.where(momentum_up, 1, np.where(momentum_down, -1, 0)),
+        "Breakout": np.where(breakout_up, 1, np.where(breakout_down, -1, 0)),
+        "Reversal": np.where(reversal_up, 1, np.where(reversal_down, -1, 0)),
+    }, index=candles.index).astype(int)
+    return out, f
+
+
+def market_bias(features: pd.DataFrame) -> Tuple[str, int, int]:
+    row = features.iloc[-1]
+    diff = float(row.up_score - row.down_score)
+    if diff >= 8:
+        direction = "UP"
+    elif diff <= -8:
+        direction = "DOWN"
+    else:
+        direction = "MIXED"
+    strength = int(min(100, round(abs(diff))))
+    return direction, strength, int(round(float(row.up_score if diff >= 0 else row.down_score)))
+
+
+# ------------------------------ Backtesting -------------------------------
+def simulate(candles: pd.DataFrame, signal_series: pd.Series, minutes: int, payout: float) -> pd.DataFrame:
+    """Signal at candle close; enter next candle open; expire at that candle close."""
+    next_start = pd.Series(candles.index, index=candles.index).shift(-1)
+    contiguous = next_start == (pd.Series(candles.index, index=candles.index) + pd.Timedelta(minutes=minutes))
+    entry = candles.Open.shift(-1)
+    exit_price = candles.Close.shift(-1)
+    direction = signal_series.astype(float)
+    move = (exit_price - entry) * direction
+    valid = (direction != 0) & contiguous & entry.notna() & exit_price.notna() & move.notna()
+    rows = pd.DataFrame(index=candles.index[valid])
+    rows["direction"] = direction[valid].astype(int)
+    rows["entry_time"] = rows.index + pd.Timedelta(minutes=minutes)
+    rows["entry"] = entry[valid]
+    rows["exit"] = exit_price[valid]
+    rows["move"] = move[valid]
+    rows["result"] = np.where(rows.move > 0, "win", np.where(rows.move < 0, "loss", "draw"))
+    payout_ratio = payout / 100.0
+    rows["pnl"] = np.where(rows.move > 0, payout_ratio, np.where(rows.move < 0, -1.0, 0.0))
+    return rows.reset_index(names="signal_time")
+
+
+def wilson_interval(wins: int, total: int, z: float = 1.96) -> Tuple[float, float]:
+    if total <= 0:
+        return 0.0, 0.0
+    p = wins / total
+    den = 1 + z * z / total
+    center = (p + z * z / (2 * total)) / den
+    half = z * math.sqrt((p * (1 - p) / total) + (z * z / (4 * total * total))) / den
+    return max(0.0, center - half) * 100, min(1.0, center + half) * 100
+
+
+def trade_stats(trades: pd.DataFrame, payout: float = 80.0) -> Dict[str, object]:
+    if trades.empty:
+        return {"Trades": 0, "Wins": 0, "Losses": 0, "Draws": 0, "Win %": None,
+                "95% CI": "—", "EV/trade": None, "Net units": 0.0, "Profit factor": None,
+                "Max DD": 0.0, "Break-even %": None}
+    wins = int((trades.result == "win").sum())
+    losses = int((trades.result == "loss").sum())
+    draws = int((trades.result == "draw").sum())
+    decided = wins + losses
+    low, high = wilson_interval(wins, decided)
+    pnl = trades.pnl.astype(float)
+    equity = pnl.cumsum()
+    dd = equity.cummax().clip(lower=0) - equity
+    gross_win = float(pnl[pnl > 0].sum())
+    gross_loss = abs(float(pnl[pnl < 0].sum()))
+    return {
+        "Trades": int(len(trades)), "Wins": wins, "Losses": losses, "Draws": draws,
+        "Win %": round(100 * wins / decided, 1) if decided else None,
+        "95% CI": f"{low:.1f}–{high:.1f}%" if decided else "—",
+        "EV/trade": round(float(pnl.mean()), 3), "Net units": round(float(pnl.sum()), 2),
+        "Profit factor": round(gross_win / gross_loss, 2) if gross_loss else ("∞" if gross_win else None),
+        "Max DD": round(float(dd.max()), 2),
+        "Break-even %": round(100 / (1 + payout / 100.0), 2),
+    }
+
+
+def split_backtest(candles: pd.DataFrame, strategy: str, minutes: int, payout: float):
+    sigs, _ = build_signals(candles, minutes)
+    trades = simulate(candles, sigs[strategy], minutes, payout)
+    n = len(candles)
+    train_end = candles.index[min(int(n * 0.60), n - 1)]
+    valid_end = candles.index[min(int(n * 0.80), n - 1)]
+    train = trades[trades.signal_time < train_end]
+    valid = trades[(trades.signal_time >= train_end) & (trades.signal_time < valid_end)]
+    test = trades[trades.signal_time >= valid_end]
+    return train, valid, test
+
+
+# ------------------------------ Data loaders ------------------------------
+def parse_csv(upload, naive_timezone: str) -> pd.DataFrame:
+    raw = pd.read_csv(upload)
+    lookup = {str(c).strip().lower(): c for c in raw.columns}
+    time_col = next((lookup[k] for k in ("time", "timestamp", "datetime", "date") if k in lookup), None)
+    if time_col is None:
+        raise ValueError("CSV needs a time/timestamp/datetime column.")
+    needed = {k: lookup.get(k) for k in ("open", "high", "low", "close")}
+    if any(v is None for v in needed.values()):
+        raise ValueError("CSV needs open, high, low and close columns.")
+    times = pd.to_datetime(raw[time_col], errors="coerce")
+    if times.isna().any():
+        raise ValueError("Some CSV timestamps could not be parsed.")
+    if times.dt.tz is None:
+        times = times.dt.tz_localize(naive_timezone, ambiguous="NaT", nonexistent="shift_forward")
+    else:
+        times = times.dt.tz_convert("UTC")
+    frame = pd.DataFrame({k.title(): raw[v].to_numpy() for k, v in needed.items()}, index=pd.DatetimeIndex(times.dt.tz_convert("UTC")))
+    return clean_ohlc(frame)
+
+
+def show_chart(candles: pd.DataFrame, features: pd.DataFrame):
+    view = candles.tail(90)
+    f = features.reindex(view.index)
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(
+        x=view.index.tz_convert(TZ), open=view.Open, high=view.High, low=view.Low, close=view.Close,
+        name="Price",
+    ))
+    fig.add_trace(go.Scatter(x=view.index.tz_convert(TZ), y=f.ema9, name="EMA 9", line=dict(width=1.2)))
+    fig.add_trace(go.Scatter(x=view.index.tz_convert(TZ), y=f.ema21, name="EMA 21", line=dict(width=1.2)))
+    fig.update_layout(
+        template="plotly_dark", height=350, margin=dict(l=8, r=8, t=16, b=8),
+        xaxis_rangeslider_visible=False, legend=dict(orientation="h", y=1.08),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# -------------------------------- Dashboard -------------------------------
+page = button_picker("page", ["Signal", "Backtest", "Best Pairs"], "Signal", 3)
+section("SELECT FOREX PAIR")
+pair = button_picker("pair", PAIRS, "EUR/USD", 3)
+section("EXPIRY · MINUTES")
+minutes = button_picker("expiry", EXPIRIES, 1, 4)
+section("STRATEGY")
+strategy = button_picker("strategy", STRATEGIES, "Smart", 3)
+
+with st.sidebar:
+    st.markdown("### Settings")
+    payout = st.slider("Quotex payout assumption (%)", 50, 95, 80, 1)
+    auto_update = st.toggle("Auto refresh", value=True)
+    refresh_seconds = st.select_slider("Refresh interval", options=[10, 15, 20, 30, 60], value=15)
+    st.divider()
+    st.caption("Yahoo is a spot-FX reference feed, not Quotex's official quote stream. OTC prices are not covered by Yahoo.")
+    st.caption("No trades are placed. Directional score is not a probability of winning.")
+
+if auto_update and st_autorefresh is not None and page == "Signal":
+    st_autorefresh(interval=refresh_seconds * 1000, key="signal_auto_refresh")
+elif auto_update and st_autorefresh is None and page == "Signal":
+    st.sidebar.info("Install streamlit-autorefresh to enable automatic refresh. Manual refresh remains available.")
+
+
+def get_live_data(selected_pair: str, selected_minutes: int):
+    raw = fetch_spot(selected_pair)
+    now = pd.Timestamp.now(tz="UTC")
+    closed = closed_minutes(raw, now)
+    if closed.empty:
+        raise ValueError("No fully closed candles in the feed yet.")
+    c = make_bars(closed, selected_minutes)
+    if len(c) < 60:
+        raise ValueError(f"Only {len(c)} complete {selected_minutes}-minute candles. At least 60 are needed for stable indicators.")
+    age_seconds = max(0.0, (now - (closed.index[-1] + pd.Timedelta(minutes=1))).total_seconds())
+    return raw, closed, c, age_seconds
+
+
+if page == "Signal":
+    a, b = st.columns([1, 3])
+    with a:
+        if st.button("↻ Refresh now", type="primary", use_container_width=True):
+            fetch_spot.clear()
+            st.rerun()
+    with b:
+        st.markdown('<div class="muted">Latest closed-candle reading · no prediction guarantee</div>', unsafe_allow_html=True)
+
     try:
-        raw=fetch(pair); d=closed(raw); now=pd.Timestamp.now(tz='UTC')
-        if d.empty: raise ValueError('No closed candles')
-        age=(now-d.index[-1]-pd.Timedelta(minutes=1)).total_seconds()
-        c=bars(d,m)
-        if len(c)<40: raise ValueError(f'Only {len(c)} complete candles; need 40.')
-        s,i=signals(c,mode); last=c.index[-1]+pd.Timedelta(minutes=m)
-        stale=age>180 or (now-last).total_seconds()>m*60+180
-        way=int(s.iloc[-1]); bias,strength,votes=direction(c)
-        label={1:'UP',-1:'DOWN',0:'NEUTRAL'}[bias] if not stale else 'WAIT'
-        setup={1:'UP',-1:'DOWN',0:'NONE'}[way]
-        color={'UP':'#32dfab','DOWN':'#ff647c','WAIT':'#f4d27a','NEUTRAL':'#f4d27a'}[label]
-        reason='Feed stale — no usable signal' if stale else ('Strategy setup present' if way else 'Directional bias only; no matching strategy setup')
-        st.markdown(f'<div class="hero"><div class="muted">{pair} · {m} MIN · {mode}</div><div class="signal" style="color:{color}">{label}</div><div>{reason}</div><div class="muted">Closed candle {last.tz_convert(TZ):%H:%M:%S} PKT</div></div>',unsafe_allow_html=True)
-        if not stale:
-            st.progress(strength/100, text=f'Directional agreement: {strength}/100 (not win probability)')
-            st.caption(f'Selected strategy setup: {setup}. Direction is not an entry instruction.')
-        a,b,c3=st.columns(3); a.metric('Last closed 1m',f'{d.Close.iloc[-1]:.5f}'); b.metric('RSI',f'{i.rsi.iloc[-1]:.1f}'); c3.metric('Feed age',f'{age:.0f}s')
-        if stale: st.warning('Price feed is stale. Market may be closed or Yahoo delayed.')
-        else: st.caption('Yahoo spot data, not Quotex quotes. OTC prices are not supported. No broker execution.')
-        view=c.tail(60)
-        fig=go.Figure(go.Candlestick(x=view.index.tz_convert(TZ),open=view.Open,high=view.High,low=view.Low,close=view.Close))
-        fig.update_layout(template='plotly_dark',height=300,margin=dict(l=0,r=0,t=10,b=0),xaxis_rangeslider_visible=False)
-        st.plotly_chart(fig,use_container_width=True)
-    except Exception as e: st.error(f'Data / signal error: {e}')
+        raw, minute_data, c, age = get_live_data(pair, minutes)
+        signal_table, features = build_signals(c, minutes)
+        bias, strength, dominant_score = market_bias(features)
+        setup = int(signal_table[strategy].iloc[-1])
+        stale = age > 180
+        if stale:
+            bias, setup = "STALE", 0
+        htf = int(np.sign(features.htf_bias.iloc[-1]))
+        regime = "TRENDING" if features.adx.iloc[-1] >= 23 else ("RANGING" if features.adx.iloc[-1] < 18 else "MIXED")
+        bias_color = {"UP": "#35dfaa", "DOWN": "#ff667e", "MIXED": "#f5d078", "STALE": "#f5d078"}[bias]
+        setup_text = {1: "UP setup", -1: "DOWN setup", 0: "No qualified setup on this candle"}[setup]
+        setup_color = "#35dfaa" if setup == 1 else ("#ff667e" if setup == -1 else "#f5d078")
+        st.markdown(
+            f'<div class="hero"><div class="muted">{pair} · {minutes} MIN EXPIRY · {strategy}</div>'
+            f'<div class="hero-word" style="color:{bias_color}">{("BIAS " + bias) if bias in ("UP","DOWN") else bias}</div>'
+            f'<div style="font-size:17px;font-weight:750;color:{setup_color}">{setup_text}</div>'
+            f'<div class="muted">Directional agreement: {strength}/100 · NOT a win probability</div>'
+            f'<div class="muted">Closed candle: {(c.index[-1] + pd.Timedelta(minutes=minutes)).tz_convert(TZ):%d %b %Y, %H:%M:%S} PKT</div></div>',
+            unsafe_allow_html=True,
+        )
+        st.progress(min(1.0, strength / 100), text=f"Directional agreement: {strength}/100 (indicator alignment only)")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Last price", f"{minute_data.Close.iloc[-1]:.5f}")
+        m2.metric("RSI 14", f"{features.rsi.iloc[-1]:.1f}" if pd.notna(features.rsi.iloc[-1]) else "—")
+        m3.metric("ADX 14", f"{features.adx.iloc[-1]:.1f}" if pd.notna(features.adx.iloc[-1]) else "—")
+        m4.metric("Market regime", regime)
+        htf_label = {1: "UP", -1: "DOWN", 0: "NEUTRAL"}.get(htf, "NEUTRAL")
+        st.markdown(
+            f'<div class="panel"><b>Signal explanation</b><br>'
+            f'<span class="muted">Higher timeframe: {htf_label} · Up score: {features.up_score.iloc[-1]:.0f}/100 · '
+            f'Down score: {features.down_score.iloc[-1]:.0f}/100 · Feed age: {age:.0f}s</span><br>'
+            f'<span class="muted">A directional bias can exist without a confirmed strategy setup. Do not treat the bias alone as an entry.</span></div>',
+            unsafe_allow_html=True,
+        )
+        show_chart(c, features)
+        st.caption("Data source: Yahoo Finance spot FX. This is not Quotex's own quote feed and does not support OTC pairs. Check the broker chart before considering any decision.")
+    except Exception as exc:
+        st.error(f"Feed or calculation issue: {exc}")
+        st.info("Try Refresh now, or use the Backtest page with a 1-minute CSV from the exact market data you want to evaluate.")
 
-if page=='Signal':
-    auto=st.toggle('Auto update every 20 seconds',value=True)
-    if st.button('Refresh data',type='primary'): fetch.clear()
-    st.fragment(run_every=20 if auto else None)(display_signal)()
-elif page=='Backtest':
-    st.caption('Next complete candle open → close, same expiry. Idealized prices; no spread, slippage or broker fills. In-sample descriptive results only.')
-    if st.button('Run backtest',type='primary'):
+elif page == "Backtest":
+    st.markdown("### Test the strategy on historical candles")
+    st.caption("The app enters at the next candle open and checks that candle's close. Test segment is chronological and is not used to tune the strategy.")
+    source = st.radio("Historical data source", ["Yahoo spot FX (last 7 days)", "Upload 1-minute CSV from your data source"], horizontal=False)
+    uploaded = None
+    if source.startswith("Upload"):
+        naive_tz = st.selectbox("Timezone for CSV timestamps without timezone", ["Asia/Karachi", "UTC", "America/New_York", "Europe/London"], index=0)
+        uploaded = st.file_uploader("Upload CSV with time, open, high, low, close", type=["csv"])
+    else:
+        naive_tz = "UTC"
+    if st.button("Run out-of-sample backtest", type="primary", use_container_width=True):
         try:
-            c=bars(closed(fetch(pair)),m)
-            if len(c)<40: raise ValueError('Insufficient candles')
-            s,_=signals(c,mode); w,l,d,p,rate=test(c,s,m,payout)
-            a,b,k=st.columns(3); a.metric('Win rate',f'{rate:.1f}%' if rate is not None else '—'); b.metric('Decided',w+l); k.metric('Net units',f'{p.sum():.2f}')
-            st.write(f'Wins: {w} · Losses: {l} · Draws: {d}')
-            if len(p): st.line_chart(p.cumsum())
-            st.warning('Short Yahoo history is not evidence of a durable edge. Validate on unseen broker data.')
-        except Exception as e: st.error(str(e))
-else:
-    st.caption('Latest closed-candle setups only. Scan can take several minutes; quotes may be delayed.')
-    if st.button('Scan pairs',type='primary'):
-        rows=[]; progress=st.progress(0.)
-        for j,pair2 in enumerate(PAIRS):
+            if source.startswith("Upload"):
+                if uploaded is None:
+                    raise ValueError("Choose a CSV file first.")
+                base = parse_csv(uploaded, naive_tz)
+                source_name = "Uploaded CSV"
+            else:
+                base = closed_minutes(fetch_spot(pair))
+                source_name = "Yahoo spot FX (not Quotex quotes)"
+            candles = make_bars(base, minutes)
+            if len(candles) < 240:
+                raise ValueError(f"Only {len(candles)} complete candles. At least 240 are recommended; more data is better.")
+            _, _, test_start = int(len(candles) * .60), int(len(candles) * .80), int(len(candles) * .80)
+            st.success(f"Loaded {len(base):,} one-minute candles; {len(candles):,} complete {minutes}-minute candles. Source: {source_name}.")
+            st.caption(f"Chronological split: first 60% training · next 20% validation · final 20% unseen test. Test starts {candles.index[test_start].tz_convert(TZ):%d %b %Y %H:%M} PKT.")
+            rows = []
+            selected_test = pd.DataFrame()
+            for name in STRATEGIES:
+                train, valid, test_trades = split_backtest(candles, name, minutes, payout)
+                stt, stv, sto = trade_stats(train, payout), trade_stats(valid, payout), trade_stats(test_trades, payout)
+                rows.append({
+                    "Strategy": name,
+                    "Train trades": stt["Trades"], "Train EV": stt["EV/trade"],
+                    "Validation trades": stv["Trades"], "Validation EV": stv["EV/trade"],
+                    "Test trades": sto["Trades"], "Test wins": sto["Wins"], "Test losses": sto["Losses"],
+                    "Test win %": sto["Win %"], "95% CI": sto["95% CI"],
+                    "Test EV": sto["EV/trade"], "Net units": sto["Net units"],
+                    "Profit factor": sto["Profit factor"], "Max DD": sto["Max DD"],
+                })
+                if name == strategy:
+                    selected_test = test_trades
+                    selected_test_name = name
+            table = pd.DataFrame(rows)
+            st.dataframe(table, hide_index=True, use_container_width=True)
+            st.download_button("Download results CSV", table.to_csv(index=False), file_name="ahmed_trader_backtest.csv", mime="text/csv")
+            st.markdown("### Selected strategy · unseen test segment")
+            selected_stats = trade_stats(selected_test, payout)
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Test win rate", f"{selected_stats['Win %']}%" if selected_stats["Win %"] is not None else "—")
+            q2.metric("Test trades", selected_stats["Trades"])
+            q3.metric("Expected value / trade", str(selected_stats["EV/trade"]))
+            q4.metric("Net units", selected_stats["Net units"])
+            if selected_stats["Trades"] < 30:
+                st.warning("Fewer than 30 test trades: the result is too small to judge reliably. Do not increase risk based on this sample.")
+            elif selected_stats["Win %"] is not None:
+                breakeven = 100 / (1 + payout / 100)
+                st.caption(f"95% win-rate confidence interval: {selected_stats['95% CI']} · Break-even at {payout}% payout: {breakeven:.2f}% (draws excluded).")
+                if selected_stats["Win %"] <= breakeven:
+                    st.warning("This test segment did not beat the payout break-even rate. No positive edge is demonstrated.")
+                else:
+                    st.info("The point estimate is above break-even, but check the confidence interval and repeat on a longer, separate dataset before drawing conclusions.")
+            if not selected_test.empty:
+                curve = selected_test.sort_values("entry_time").set_index("entry_time").pnl.cumsum()
+                st.line_chart(curve, height=230)
+            st.warning("This is a historical simulation, not live results. It does not include broker execution differences, price feed mismatch, latency, or payout changes. A Yahoo backtest cannot validate Quotex/OTC performance.")
+        except Exception as exc:
+            st.error(f"Backtest could not run: {exc}")
+
+else:  # Best Pairs scanner
+    st.markdown("### Live directional scanner")
+    st.caption("Ranks pair readings by indicator agreement, not by expected profit. It never labels a pair as guaranteed or proven best.")
+    if st.button("Scan all 21 pairs", type="primary", use_container_width=True):
+        rows = []
+        progress = st.progress(0.0)
+        for i, scan_pair in enumerate(PAIRS):
             try:
-                d=closed(fetch(pair2)); c=bars(d,m)
-                if len(c)<40: raise ValueError('Not enough candles')
-                age=(pd.Timestamp.now(tz='UTC')-d.index[-1]-pd.Timedelta(minutes=1)).total_seconds()
-                s,_=signals(c,mode); bias,strength,_=direction(c)
-                rows.append({'Pair':pair2,'Direction':{1:'UP',-1:'DOWN',0:'NEUTRAL'}[bias] if age<=180 else 'STALE','Setup':{1:'UP',-1:'DOWN',0:'NONE'}[int(s.iloc[-1])] if age<=180 else 'STALE','Agreement':strength,'Price':float(d.Close.iloc[-1])})
-            except Exception as e: rows.append({'Pair':pair2,'Setup':'NO DATA','Error':str(e)[:100]})
-            progress.progress((j+1)/len(PAIRS))
-        st.dataframe(pd.DataFrame(rows).sort_values('Agreement',ascending=False,na_position='last') if any('Agreement' in r for r in rows) else pd.DataFrame(rows),hide_index=True,use_container_width=True)
-st.caption('No orders placed · Spot FX only · Directional agreement is not a win rate · Past results do not predict future returns.')
+                raw = fetch_spot(scan_pair)
+                closed = closed_minutes(raw)
+                candles = make_bars(closed, minutes)
+                if len(candles) < 60:
+                    raise ValueError("insufficient complete candles")
+                sigs, feats = build_signals(candles, minutes)
+                bias, strength, dominant = market_bias(feats)
+                setup = int(sigs[strategy].iloc[-1])
+                age = (pd.Timestamp.now(tz="UTC") - (closed.index[-1] + pd.Timedelta(minutes=1))).total_seconds()
+                if age > 180:
+                    bias, setup = "STALE", 0
+                rows.append({
+                    "Pair": scan_pair, "Bias": bias,
+                    "Setup": {1: "UP", -1: "DOWN", 0: "NONE"}[setup],
+                    "Agreement": strength, "Up score": int(feats.up_score.iloc[-1]),
+                    "Down score": int(feats.down_score.iloc[-1]), "RSI": round(float(feats.rsi.iloc[-1]), 1),
+                    "Feed age (s)": int(age),
+                })
+            except Exception as exc:
+                rows.append({"Pair": scan_pair, "Bias": "NO DATA", "Setup": "—", "Error": str(exc)[:90]})
+            progress.progress((i + 1) / len(PAIRS))
+        result = pd.DataFrame(rows)
+        if "Agreement" in result.columns:
+            result = result.sort_values("Agreement", ascending=False, na_position="last")
+        st.dataframe(result, hide_index=True, use_container_width=True)
+        st.download_button("Download scanner CSV", result.to_csv(index=False), file_name="ahmed_trader_pair_scan.csv", mime="text/csv")
+
+st.divider()
+st.caption("No broker orders are placed. Indicator agreement is not a probability of winning. Forex spot feeds can differ from Quotex quotes, and OTC prices are not represented by Yahoo Finance.")
