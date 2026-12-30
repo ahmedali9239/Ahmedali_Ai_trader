@@ -8,11 +8,13 @@ actual price source you use, then compare it with the broker chart.
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -111,6 +113,105 @@ def fetch_spot(pair: str) -> pd.DataFrame:
         prepost=False, timeout=20,
     )
     return clean_ohlc(raw)
+
+
+# -------------------------- Quotex OTCFeed source -------------------------
+OTC_BASE = "https://otcfeed.com"
+OTC_PREVIEW = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
+
+
+def read_otc_api_key() -> str:
+    """Read the key from Streamlit Cloud Secrets or the server environment."""
+    key = os.getenv("OTCFEED_API_KEY", "").strip()
+    try:
+        key = (st.secrets.get("OTCFEED_API_KEY", "") or key).strip()
+        otc_section = st.secrets.get("otcfeed", {})
+        if isinstance(otc_section, dict):
+            key = (otc_section.get("api_key", "") or key).strip()
+    except Exception:
+        pass
+    return key
+
+
+@st.cache_data(ttl=21600, show_spinner=False, max_entries=2)
+def fetch_otc_symbols(api_key: str = ""):
+    """Fetch available symbol metadata; cached for six hours to conserve quota."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    response = requests.get(f"{OTC_BASE}/v1/symbols", headers=headers, timeout=18)
+    if response.status_code == 429:
+        raise RuntimeError("OTCFeed request limit reached while loading its symbol list. Try later.")
+    response.raise_for_status()
+    payload = response.json()
+    symbols = payload.get("symbols", [])
+    rows = []
+    for item in symbols:
+        symbol = str(item.get("symbol", ""))
+        broker = str(item.get("broker", "quotex")).lower()
+        if symbol.endswith("_otc") and broker == "quotex":
+            rows.append({
+                "symbol": symbol,
+                "name": str(item.get("name") or symbol.replace("_otc", " (OTC)")),
+                "status": str(item.get("status") or "UNKNOWN"),
+                "live": bool(item.get("live", False)),
+                "payout": (item.get("payout") or {}).get("value"),
+            })
+    return sorted(rows, key=lambda row: row["name"])
+
+
+@st.cache_data(ttl=12, show_spinner=False, max_entries=12)
+def fetch_otc_candles(symbol: str, timeframe: str, limit: int, api_key: str):
+    """Fetch one page of Quotex-specific candles from OTCFeed."""
+    if not api_key:
+        raise RuntimeError(
+            "OTCFeed API key missing. Create a free key at otcfeed.com, then add "
+            "OTCFEED_API_KEY in Streamlit Cloud → App settings → Secrets."
+        )
+    response = requests.get(
+        f"{OTC_BASE}/v1/candles",
+        params={"symbol": symbol, "tf": timeframe, "limit": limit},
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=22,
+    )
+    if response.status_code == 401:
+        raise RuntimeError("OTCFeed rejected the API key. Check your Streamlit secret.")
+    if response.status_code == 403:
+        raise RuntimeError(
+            "OTCFeed locked this symbol or timeframe for your plan. The free plan opens "
+            "up to five symbols per day; check your OTCFeed account limits."
+        )
+    if response.status_code == 429:
+        raise RuntimeError(
+            "OTCFeed daily or per-minute quota reached. Wait for the quota reset or check your plan."
+        )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("ok") is False:
+        raise RuntimeError(str(payload.get("error") or payload.get("message") or "OTCFeed returned an error."))
+    return payload
+
+
+def otc_payload_to_frame(payload: dict) -> pd.DataFrame:
+    """Convert only complete OTCFeed candles to a UTC OHLC frame."""
+    rows = payload.get("candles", [])
+    rows = [row for row in rows if row.get("complete", True)]
+    if not rows:
+        raise ValueError("OTCFeed returned no completed candles for this pair/timeframe.")
+    index = pd.to_datetime([int(row["time"]) for row in rows], unit="s", utc=True)
+    frame = pd.DataFrame(
+        {key.title(): [row[key.lower()] for row in rows] for key in ("Open", "High", "Low", "Close")},
+        index=index,
+    )
+    frame = frame.apply(pd.to_numeric, errors="coerce").dropna()
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+    return frame
+
+
+def aggregate_otc_5s_to_1m(seconds: pd.DataFrame) -> pd.DataFrame:
+    """Build a minute only when all twelve 5-second candles are present."""
+    grouped = seconds.resample("1min", origin="epoch", label="left", closed="left")
+    bars = grouped.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+    count = grouped["Close"].count()
+    return bars[count == 12].dropna()
 
 
 def closed_minutes(data: pd.DataFrame, now: pd.Timestamp | None = None) -> pd.DataFrame:
@@ -442,6 +543,34 @@ def show_chart(candles: pd.DataFrame, features: pd.DataFrame):
 page = button_picker("page", ["Signal", "Backtest", "Best Pairs"], "Signal", 3)
 section("SELECT FOREX PAIR")
 pair = button_picker("pair", PAIRS, "EUR/USD", 3)
+
+# Separate optional selector: the existing forex button grid remains unchanged.
+section("QUOTEX OTC PAIR · OPTIONAL")
+otc_api_key = read_otc_api_key()
+try:
+    otc_symbol_rows = fetch_otc_symbols(otc_api_key)
+    otc_symbols_error = ""
+except Exception as symbol_error:
+    otc_symbol_rows = [{"symbol": s, "name": s.replace("_otc", " (OTC)"), "status": "PREVIEW", "live": False, "payout": None} for s in OTC_PREVIEW]
+    otc_symbols_error = str(symbol_error)
+otc_symbol_map = {row["symbol"]: row for row in otc_symbol_rows}
+OTC_NONE = "— Use the Forex pair buttons above —"
+otc_choice = st.selectbox(
+    "Choose a separate Quotex OTC pair",
+    [OTC_NONE] + [row["symbol"] for row in otc_symbol_rows],
+    index=0,
+    format_func=lambda value: OTC_NONE if value == OTC_NONE else (
+        f"{otc_symbol_map[value]['name']} · {otc_symbol_map[value]['status']}"
+    ),
+    key="quotex_otc_pair_dropdown",
+)
+otc_symbol = None if otc_choice == OTC_NONE else otc_choice
+active_pair = otc_symbol or pair
+if otc_symbols_error:
+    st.caption("OTC symbol list fallback is shown; live symbol discovery did not complete: " + otc_symbols_error[:160])
+if otc_symbol and not otc_api_key:
+    st.warning("OTC pair selected, but its candle feed needs an OTCFeed API key. Add it in Streamlit Cloud Secrets; do not paste the key into chat.")
+
 section("EXPIRY · MINUTES")
 minutes = button_picker("expiry", EXPIRIES, 1, 4)
 section("STRATEGY")
@@ -456,23 +585,45 @@ with st.sidebar:
     st.caption("Yahoo is a spot-FX reference feed, not Quotex's official quote stream. OTC prices are not covered by Yahoo.")
     st.caption("No trades are placed. Directional score is not a probability of winning.")
 
-if auto_update and st_autorefresh is not None and page == "Signal":
+if auto_update and st_autorefresh is not None and page == "Signal" and not otc_symbol:
     st_autorefresh(interval=refresh_seconds * 1000, key="signal_auto_refresh")
-elif auto_update and st_autorefresh is None and page == "Signal":
+elif auto_update and st_autorefresh is None and page == "Signal" and not otc_symbol:
     st.sidebar.info("Install streamlit-autorefresh to enable automatic refresh. Manual refresh remains available.")
+elif page == "Signal" and otc_symbol:
+    st.sidebar.info("OTCFeed mode uses manual refresh to protect API quota. The free API key has daily request and pair limits.")
 
 
-def get_live_data(selected_pair: str, selected_minutes: int):
-    raw = fetch_spot(selected_pair)
+def get_live_data(selected_pair: str, selected_minutes: int, selected_otc: str | None = None):
     now = pd.Timestamp.now(tz="UTC")
+    if selected_otc:
+        payload = fetch_otc_candles(selected_otc, "5s", 5000, otc_api_key)
+        five_second_data = otc_payload_to_frame(payload)
+        minute_data = aggregate_otc_5s_to_1m(five_second_data)
+        closed = closed_minutes(minute_data, now)
+        if closed.empty:
+            raise ValueError("OTCFeed has not supplied a complete closed minute yet. Check pair status and refresh.")
+        candles = make_bars(closed, selected_minutes)
+        source_age = max(0.0, (now - (closed.index[-1] + pd.Timedelta(minutes=1))).total_seconds())
+        if len(candles) < 60:
+            raise ValueError(f"Only {len(candles)} complete {selected_minutes}-minute candles could be built from OTCFeed 5-second data; at least 60 are needed.")
+        meta = {
+            "source": "OTCFeed · Quotex OTC · 5-second candles",
+            "five_second_bars": len(five_second_data),
+            "last_5s": five_second_data.index[-1],
+            "payout": (payload.get("payout") or {}).get("value"),
+            "status": otc_symbol_map.get(selected_otc, {}).get("status", "UNKNOWN"),
+        }
+        return five_second_data, closed, candles, source_age, meta
+
+    raw = fetch_spot(selected_pair)
     closed = closed_minutes(raw, now)
     if closed.empty:
         raise ValueError("No fully closed candles in the feed yet.")
-    c = make_bars(closed, selected_minutes)
-    if len(c) < 60:
-        raise ValueError(f"Only {len(c)} complete {selected_minutes}-minute candles. At least 60 are needed for stable indicators.")
+    candles = make_bars(closed, selected_minutes)
+    if len(candles) < 60:
+        raise ValueError(f"Only {len(candles)} complete {selected_minutes}-minute candles. At least 60 are needed for stable indicators.")
     age_seconds = max(0.0, (now - (closed.index[-1] + pd.Timedelta(minutes=1))).total_seconds())
-    return raw, closed, c, age_seconds
+    return raw, closed, candles, age_seconds, None
 
 
 if page == "Signal":
@@ -480,12 +631,13 @@ if page == "Signal":
     with a:
         if st.button("↻ Refresh now", type="primary", use_container_width=True):
             fetch_spot.clear()
+            fetch_otc_candles.clear()
             st.rerun()
     with b:
         st.markdown('<div class="muted">Latest closed-candle reading · no prediction guarantee</div>', unsafe_allow_html=True)
 
     try:
-        raw, minute_data, c, age = get_live_data(pair, minutes)
+        raw, minute_data, c, age, feed_meta = get_live_data(pair, minutes, otc_symbol)
         signal_table, features = build_signals(c, minutes)
         direction, wins, losses, draws = next_forecast(c, features, minutes)
         step = pd.Timedelta(minutes=minutes)
@@ -496,7 +648,7 @@ if page == "Signal":
         word = {1: "UP", -1: "DOWN", 0: "NO EDGE"}[d] if not stale else "STALE"
         color = {"UP": "#35dfaa", "DOWN": "#ff667e"}.get(word, "#f5d078")
         st.markdown(
-            f'<div class="hero"><div class="muted">{pair} · NEXT FULL {minutes} MIN CANDLE</div>'
+            f'<div class="hero"><div class="muted">{active_pair} · NEXT FULL {minutes} MIN CANDLE</div>'
             f'<div class="hero-word" style="color:{color}">{word}</div>'
             f'<div class="muted">Forecast only · not a guaranteed trade</div>'
             f'<div>Starts {target.tz_convert(TZ):%H:%M:%S} PKT</div>'
@@ -516,6 +668,12 @@ if page == "Signal":
                    f"95% Wilson interval: {lo:.1f}–{hi:.1f}% (approximate; serial dependence not accounted for).")
         if n < 100:
             st.warning("Small test sample. Accuracy is not reliable.")
+        if feed_meta:
+            payout_text = f" · current payout {feed_meta['payout']}%" if feed_meta.get("payout") is not None else ""
+            st.caption(
+                f"Source: {feed_meta['source']} · {feed_meta['five_second_bars']:,} completed 5-second candles "
+                f"· last 5s candle {feed_meta['last_5s'].tz_convert(TZ):%H:%M:%S} PKT · provider status {feed_meta['status']}" + payout_text
+            )
         st.caption("Fixed indicator-score rule, not a trained probability. No spread, payout, latency or broker quote differences included. "
                    "Yahoo spot data is not Quotex data, especially OTC. This is not proof of a profitable edge.")
         st.markdown("### Latest closed-candle indicators")
@@ -524,7 +682,10 @@ if page == "Signal":
         m2.metric("RSI 14", f"{features.rsi.iloc[-1]:.1f}")
         m3.metric("Feed age (s)", f"{age:.0f}")
         show_chart(c, features)
-        st.caption("Data source: Yahoo Finance spot FX. This is not Quotex's own quote feed and does not support OTC pairs. Check the broker chart before considering any decision.")
+        if feed_meta:
+            st.caption("OTCFeed is an independent Quotex OTC data service, not Quotex itself. Compare the selected pair/time candle with your Quotex chart; any difference invalidates the test.")
+        else:
+            st.caption("Data source: Yahoo Finance spot FX. This is not Quotex's own quote feed and does not support OTC pairs. Check the broker chart before considering any decision.")
     except Exception as exc:
         st.error(f"Feed or calculation issue: {exc}")
         st.info("Try Refresh now, or use the Backtest page with a 1-minute CSV from the exact market data you want to evaluate.")
@@ -532,7 +693,11 @@ if page == "Signal":
 elif page == "Backtest":
     st.markdown("### Test the strategy on historical candles")
     st.caption("The app enters at the next candle open and checks that candle's close. Test segment is chronological and is not used to tune the strategy.")
-    source = st.radio("Historical data source", ["Yahoo spot FX (last 7 days)", "Upload 1-minute CSV from your data source"], horizontal=False)
+    source = st.radio(
+        "Historical data source",
+        ["Yahoo spot FX (last 7 days)", "OTCFeed Quotex OTC (1-minute historical candles)", "Upload 1-minute CSV from your data source"],
+        horizontal=False,
+    )
     uploaded = None
     if source.startswith("Upload"):
         naive_tz = st.selectbox("Timezone for CSV timestamps without timezone", ["Asia/Karachi", "UTC", "America/New_York", "Europe/London"], index=0)
@@ -546,12 +711,19 @@ elif page == "Backtest":
                     raise ValueError("Choose a CSV file first.")
                 base = parse_csv(uploaded, naive_tz)
                 source_name = "Uploaded CSV"
+            elif source.startswith("OTCFeed"):
+                if not otc_symbol:
+                    raise ValueError("Select a Quotex OTC pair in the separate dropdown above first.")
+                otc_history = fetch_otc_candles(otc_symbol, "1m", 5000, otc_api_key)
+                base = otc_payload_to_frame(otc_history)
+                base = closed_minutes(base)
+                source_name = f"OTCFeed Quotex OTC 1m history ({otc_symbol})"
             else:
                 base = closed_minutes(fetch_spot(pair))
                 source_name = "Yahoo spot FX (not Quotex quotes)"
             candles = make_bars(base, minutes)
             if len(candles) < 240:
-                raise ValueError(f"Only {len(candles)} complete candles. At least 240 are recommended; more data is better.")
+                raise ValueError(f"Only {len(candles)} complete candles. At least 240 are recommended; free OTCFeed history is limited to the last three days.")
             _, _, test_start = int(len(candles) * .60), int(len(candles) * .80), int(len(candles) * .80)
             st.success(f"Loaded {len(base):,} one-minute candles; {len(candles):,} complete {minutes}-minute candles. Source: {source_name}.")
             st.caption(f"Chronological split: first 60% training · next 20% validation · final 20% unseen test. Test starts {candles.index[test_start].tz_convert(TZ):%d %b %Y %H:%M} PKT.")
@@ -634,4 +806,4 @@ else:  # Best Pairs scanner
         st.download_button("Download scanner CSV", result.to_csv(index=False), file_name="ahmed_trader_pair_scan.csv", mime="text/csv")
 
 st.divider()
-st.caption("No broker orders are placed. Indicator agreement is not a probability of winning. Forex spot feeds can differ from Quotex quotes, and OTC prices are not represented by Yahoo Finance.")
+st.caption("No broker orders are placed. Indicator agreement is not a probability of winning. Yahoo Finance is only spot-FX reference data; the separate OTC dropdown uses OTCFeed's independent Quotex-specific quote archive and must be compared with the broker chart.")
