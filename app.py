@@ -1,4 +1,4 @@
-"""Ahmed AI Trader V6 — market-analysis and research dashboard.
+"""Ahmed AI Trader V7 — market-analysis and research dashboard.
 
 No broker login, no order execution, and no guaranteed-return claims.
 Yahoo data is spot-FX reference data and is NOT Quotex/OTC pricing.
@@ -22,7 +22,7 @@ except Exception:  # graceful fallback if the optional refresh package is unavai
     st_autorefresh = None
 
 # ---------------------------- Page and styling ----------------------------
-st.set_page_config(page_title="Ahmed AI Trader V6", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Ahmed AI Trader V7", page_icon="📈", layout="wide")
 TZ = "Asia/Karachi"
 PAIRS = "AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GBP EUR/JPY EUR/USD GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY".split()
 EXPIRIES = [1, 2, 3, 5]
@@ -48,7 +48,7 @@ st.markdown("""
 @media(max-width:650px) { .block-container{padding-left:.65rem;padding-right:.65rem}.panel,.hero{padding:12px}.subbrand{font-size:10px} }
 </style>
 <div class="brand">AHMED AI TRADER</div>
-<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V6</div>
+<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V7</div>
 """, unsafe_allow_html=True)
 
 # ------------------------------- UI helpers -------------------------------
@@ -306,6 +306,29 @@ def market_bias(features: pd.DataFrame) -> Tuple[str, int, int]:
     return direction, strength, int(round(float(row.up_score if diff >= 0 else row.down_score)))
 
 
+# Forecast the next FULL bar after the currently forming bar, using only closed bars.
+# A score difference is a heuristic, not a calibrated probability.
+def next_forecast(candles: pd.DataFrame, features: pd.DataFrame, minutes: int):
+    step = pd.Timedelta(minutes=minutes)
+    score = features.up_score - features.down_score
+    direction = pd.Series(np.sign(score).fillna(0).astype(int), index=candles.index)
+    # Forecast made from bar i; target is bar i+2 (i+1 is already forming).
+    target_open = candles.Open.shift(-2)
+    target_close = candles.Close.shift(-2)
+    times = pd.Series(candles.index, index=candles.index)
+    contiguous = (times.shift(-1) == times + step) & (times.shift(-2) == times + 2 * step)
+    move = target_close - target_open
+    eligible = contiguous & direction.ne(0) & move.notna()
+    # Final 20% only; fixed rule, no parameter selection on test data.
+    split = int(len(candles) * 0.8)
+    test = eligible & (np.arange(len(candles)) >= split)
+    signed = move[test] * direction[test]
+    wins = int((signed > 0).sum())
+    losses = int((signed < 0).sum())
+    draws = int((signed == 0).sum())
+    return direction, wins, losses, draws
+
+
 # ------------------------------ Backtesting -------------------------------
 def simulate(candles: pd.DataFrame, signal_series: pd.Series, minutes: int, payout: float) -> pd.DataFrame:
     """Signal at candle close; enter next candle open; expire at that candle close."""
@@ -464,38 +487,42 @@ if page == "Signal":
     try:
         raw, minute_data, c, age = get_live_data(pair, minutes)
         signal_table, features = build_signals(c, minutes)
-        bias, strength, dominant_score = market_bias(features)
-        setup = int(signal_table[strategy].iloc[-1])
-        stale = age > 180
+        direction, wins, losses, draws = next_forecast(c, features, minutes)
+        step = pd.Timedelta(minutes=minutes)
+        target = c.index[-1] + 2 * step
+        now = pd.Timestamp.now(tz="UTC")
+        stale = age > 90 or not (target - step <= now < target)
+        d = int(direction.iloc[-1])
+        word = {1: "UP", -1: "DOWN", 0: "NO EDGE"}[d] if not stale else "STALE"
+        color = {"UP": "#35dfaa", "DOWN": "#ff667e"}.get(word, "#f5d078")
+        st.markdown(
+            f'<div class="hero"><div class="muted">{pair} · NEXT FULL {minutes} MIN CANDLE</div>'
+            f'<div class="hero-word" style="color:{color}">{word}</div>'
+            f'<div class="muted">Forecast only · not a guaranteed trade</div>'
+            f'<div>Starts {target.tz_convert(TZ):%H:%M:%S} PKT</div>'
+            f'<div>Ends {(target + step).tz_convert(TZ):%H:%M:%S} PKT</div></div>',
+            unsafe_allow_html=True)
+        st.caption("Forecast: target candle close vs its own open. The currently forming candle is skipped. A new forecast may change until the target starts.")
         if stale:
-            bias, setup = "STALE", 0
-        htf = int(np.sign(features.htf_bias.iloc[-1]))
-        regime = "TRENDING" if features.adx.iloc[-1] >= 23 else ("RANGING" if features.adx.iloc[-1] < 18 else "MIXED")
-        bias_color = {"UP": "#35dfaa", "DOWN": "#ff667e", "MIXED": "#f5d078", "STALE": "#f5d078"}[bias]
-        setup_text = {1: "UP setup", -1: "DOWN setup", 0: "No qualified setup on this candle"}[setup]
-        setup_color = "#35dfaa" if setup == 1 else ("#ff667e" if setup == -1 else "#f5d078")
-        st.markdown(
-            f'<div class="hero"><div class="muted">{pair} · {minutes} MIN EXPIRY · {strategy}</div>'
-            f'<div class="hero-word" style="color:{bias_color}">{("BIAS " + bias) if bias in ("UP","DOWN") else bias}</div>'
-            f'<div style="font-size:17px;font-weight:750;color:{setup_color}">{setup_text}</div>'
-            f'<div class="muted">Directional agreement: {strength}/100 · NOT a win probability</div>'
-            f'<div class="muted">Closed candle: {(c.index[-1] + pd.Timedelta(minutes=minutes)).tz_convert(TZ):%d %b %Y, %H:%M:%S} PKT</div></div>',
-            unsafe_allow_html=True,
-        )
-        st.progress(min(1.0, strength / 100), text=f"Directional agreement: {strength}/100 (indicator alignment only)")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Last price", f"{minute_data.Close.iloc[-1]:.5f}")
-        m2.metric("RSI 14", f"{features.rsi.iloc[-1]:.1f}" if pd.notna(features.rsi.iloc[-1]) else "—")
-        m3.metric("ADX 14", f"{features.adx.iloc[-1]:.1f}" if pd.notna(features.adx.iloc[-1]) else "—")
-        m4.metric("Market regime", regime)
-        htf_label = {1: "UP", -1: "DOWN", 0: "NEUTRAL"}.get(htf, "NEUTRAL")
-        st.markdown(
-            f'<div class="panel"><b>Signal explanation</b><br>'
-            f'<span class="muted">Higher timeframe: {htf_label} · Up score: {features.up_score.iloc[-1]:.0f}/100 · '
-            f'Down score: {features.down_score.iloc[-1]:.0f}/100 · Feed age: {age:.0f}s</span><br>'
-            f'<span class="muted">A directional bias can exist without a confirmed strategy setup. Do not treat the bias alone as an entry.</span></div>',
-            unsafe_allow_html=True,
-        )
+            st.warning("Feed is stale or target timing is unavailable. Do not use this forecast.")
+        st.markdown("### Historical next-candle check")
+        n = wins + losses
+        lo, hi = wilson_interval(wins, n)
+        a1, a2, a3 = st.columns(3)
+        a1.metric("Test accuracy", f"{100*wins/n:.1f}%" if n else "—")
+        a2.metric("Decided samples", n)
+        a3.metric("Draws", draws)
+        st.caption(f"Final 20% of available candles; {wins} wins, {losses} losses. "
+                   f"95% Wilson interval: {lo:.1f}–{hi:.1f}% (approximate; serial dependence not accounted for).")
+        if n < 100:
+            st.warning("Small test sample. Accuracy is not reliable.")
+        st.caption("Fixed indicator-score rule, not a trained probability. No spread, payout, latency or broker quote differences included. "
+                   "Yahoo spot data is not Quotex data, especially OTC. This is not proof of a profitable edge.")
+        st.markdown("### Latest closed-candle indicators")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Last close", f"{minute_data.Close.iloc[-1]:.5f}")
+        m2.metric("RSI 14", f"{features.rsi.iloc[-1]:.1f}")
+        m3.metric("Feed age (s)", f"{age:.0f}")
         show_chart(c, features)
         st.caption("Data source: Yahoo Finance spot FX. This is not Quotex's own quote feed and does not support OTC pairs. Check the broker chart before considering any decision.")
     except Exception as exc:
