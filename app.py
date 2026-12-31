@@ -1,14 +1,16 @@
-"""Ahmed AI Trader V7 — market-analysis and research dashboard.
+"""Ahmed AI Trader V9 — next-candle directional signal dashboard.
 
-No broker login, no order execution, and no guaranteed-return claims.
-Yahoo data is spot-FX reference data and is NOT Quotex/OTC pricing.
-For Quotex-specific testing, import a 1-minute candle CSV exported from the
-actual price source you use, then compare it with the broker chart.
+Signals are based only on completed candles. No broker orders are placed.
+PyQuotex is an unofficial community integration; use demo mode only.
+Yahoo is spot-FX reference data, not Quotex/OTC pricing.
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import math
 import os
+import time
 from typing import Dict, Tuple
 
 import numpy as np
@@ -24,7 +26,7 @@ except Exception:  # graceful fallback if the optional refresh package is unavai
     st_autorefresh = None
 
 # ---------------------------- Page and styling ----------------------------
-st.set_page_config(page_title="Ahmed AI Trader V7", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Ahmed AI Trader V9", page_icon="📈", layout="wide")
 TZ = "Asia/Karachi"
 PAIRS = "AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GBP EUR/JPY EUR/USD GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY".split()
 EXPIRIES = [1, 2, 3, 5]
@@ -50,7 +52,7 @@ st.markdown("""
 @media(max-width:650px) { .block-container{padding-left:.65rem;padding-right:.65rem}.panel,.hero{padding:12px}.subbrand{font-size:10px} }
 </style>
 <div class="brand">AHMED AI TRADER</div>
-<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V7</div>
+<div class="subbrand">LIVE NEXT-CANDLE SIGNALS · V9</div>
 """, unsafe_allow_html=True)
 
 # ------------------------------- UI helpers -------------------------------
@@ -117,7 +119,7 @@ def fetch_spot(pair: str) -> pd.DataFrame:
 
 # -------------------------- Quotex OTCFeed source -------------------------
 OTC_BASE = "https://otcfeed.com"
-OTC_PREVIEW = ["EURUSD_otc", "GBPUSD_otc", "USDJPY_otc"]
+OTC_PREVIEW = [p.replace("/", "") + "_otc" for p in PAIRS]
 
 
 def read_otc_api_key() -> str:
@@ -131,6 +133,101 @@ def read_otc_api_key() -> str:
     except Exception:
         pass
     return key
+
+
+
+def read_pyquotex_credentials() -> Tuple[str, str]:
+    """Read credentials from Streamlit Secrets; never ask users to paste them in chat."""
+    email = os.getenv("PYQUOTEX_EMAIL", "").strip()
+    password = os.getenv("PYQUOTEX_PASSWORD", "").strip()
+    try:
+        section = st.secrets.get("pyquotex", {})
+        if isinstance(section, dict):
+            email = (section.get("email", "") or email).strip()
+            password = (section.get("password", "") or password).strip()
+        email = (st.secrets.get("PYQUOTEX_EMAIL", "") or email).strip()
+        password = (st.secrets.get("PYQUOTEX_PASSWORD", "") or password).strip()
+    except Exception:
+        pass
+    return email, password
+
+
+def pyquotex_payload_to_frame(payload) -> pd.DataFrame:
+    """Normalize PyQuotex candle dictionaries to UTC OHLC candles."""
+    if isinstance(payload, dict):
+        payload = payload.get("candles") or payload.get("data") or payload.get("history") or []
+    if not isinstance(payload, (list, tuple)) or not payload:
+        raise ValueError("PyQuotex returned no candle rows for this pair.")
+    frame = pd.DataFrame(payload)
+    lookup = {str(c).lower(): c for c in frame.columns}
+    aliases = {
+        "open": ("open", "o"), "high": ("high", "h"),
+        "low": ("low", "l"), "close": ("close", "c"),
+    }
+    selected = {}
+    for target, names in aliases.items():
+        source = next((lookup[n] for n in names if n in lookup), None)
+        if source is None:
+            raise ValueError(f"PyQuotex candle response is missing {target} prices.")
+        selected[target.title()] = pd.to_numeric(frame[source], errors="coerce").to_numpy()
+    time_col = next((lookup[n] for n in ("time", "timestamp", "from", "at", "datetime") if n in lookup), None)
+    if time_col is None:
+        raise ValueError("PyQuotex candle response has no timestamp field.")
+    raw_time = pd.to_numeric(frame[time_col], errors="coerce")
+    numeric = raw_time.dropna()
+    if numeric.empty:
+        raise ValueError("PyQuotex candle timestamps are invalid.")
+    unit = "ms" if float(numeric.abs().median()) > 10**12 else "s"
+    index = pd.to_datetime(raw_time, unit=unit, errors="coerce", utc=True)
+    result = pd.DataFrame(selected, index=pd.DatetimeIndex(index))
+    result = result.dropna()
+    result = result[~result.index.duplicated(keep="last")].sort_index()
+    if result.empty:
+        raise ValueError("PyQuotex returned no valid OHLC candles.")
+    return result
+
+
+@st.cache_data(ttl=20, show_spinner=False, max_entries=8)
+def fetch_pyquotex_candles(email: str, password: str, asset: str, period_seconds: int) -> pd.DataFrame:
+    """Fetch up to 200 candles at the selected expiry from Quotex via PyQuotex."""
+    try:
+        from pyquotex.stable_api import Quotex
+    except Exception as exc:
+        raise RuntimeError(
+            "PyQuotex library is not installed. Add the GitHub install line from the supplied requirements.txt."
+        ) from exc
+
+    async def _load():
+        client = Quotex(email=email, password=password, lang="en")
+        try:
+            # Force practice/demo account mode; this app does not submit orders.
+            mode_setter = getattr(client, "set_account_mode", None)
+            if callable(mode_setter):
+                mode_result = mode_setter("PRACTICE")
+                if inspect.isawaitable(mode_result):
+                    await mode_result
+            else:
+                client.account_is_demo = 1
+
+            connected, message = await client.connect()
+            if not connected:
+                raise RuntimeError(f"PyQuotex could not connect: {message}")
+            # The documented get_candles method returns up to 200 candles.
+            rows = await client.get_candles(asset, int(time.time()), 200 * period_seconds, period_seconds)
+            return rows
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                pass
+
+    try:
+        payload = asyncio.run(_load())
+    except RuntimeError as exc:
+        if "asyncio.run() cannot be called" in str(exc):
+            raise RuntimeError("The PyQuotex connection needs a clean Streamlit Python event loop. Restart the app and refresh once.") from exc
+        raise
+    return pyquotex_payload_to_frame(payload)
 
 
 @st.cache_data(ttl=21600, show_spinner=False, max_entries=2)
@@ -407,27 +504,75 @@ def market_bias(features: pd.DataFrame) -> Tuple[str, int, int]:
     return direction, strength, int(round(float(row.up_score if diff >= 0 else row.down_score)))
 
 
-# Forecast the next FULL bar after the currently forming bar, using only closed bars.
-# A score difference is a heuristic, not a calibrated probability.
+# Directional signal: require several independent indicators to agree.
+# This is a rule-based filter, NOT a trained probability or a win guarantee.
+def directional_signal(candles: pd.DataFrame, features: pd.DataFrame):
+    close, open_price = candles.Close, candles.Open
+    e9, e21, e50 = features.ema9, features.ema21, features.ema50
+    rsi = features.rsi
+    macd = features.macd_hist
+    htf = features.htf_bias
+
+    up_points = (
+        (e9 > e21).astype(int) * 2
+        + (e21 > e50).astype(int)
+        + (htf > 0).astype(int) * 2
+        + (macd > 0).astype(int)
+        + rsi.between(52, 68).astype(int)
+        + (close > e9).astype(int)
+        + (close > close.shift(2)).astype(int)
+        + (close > open_price).astype(int)
+    )
+    down_points = (
+        (e9 < e21).astype(int) * 2
+        + (e21 < e50).astype(int)
+        + (htf < 0).astype(int) * 2
+        + (macd < 0).astype(int)
+        + rsi.between(32, 48).astype(int)
+        + (close < e9).astype(int)
+        + (close < close.shift(2)).astype(int)
+        + (close < open_price).astype(int)
+    )
+
+    # Structural checks prevent a tiny score edge from becoming a CALL/PUT.
+    up_confirmed = (
+        (up_points >= 7) & ((up_points - down_points) >= 4)
+        & (e9 > e21) & (htf > 0) & (macd > 0)
+        & (features.adx >= 16) & features.vol_ok
+    )
+    down_confirmed = (
+        (down_points >= 7) & ((down_points - up_points) >= 4)
+        & (e9 < e21) & (htf < 0) & (macd < 0)
+        & (features.adx >= 16) & features.vol_ok
+    )
+    direction = pd.Series(
+        np.where(up_confirmed, 1, np.where(down_confirmed, -1, 0)),
+        index=candles.index, dtype=int,
+    )
+    strength = pd.Series(
+        np.where(direction.ne(0), (up_points - down_points).abs() * 10, 0),
+        index=candles.index, dtype=int,
+    ).clip(0, 100)
+    return direction, strength
+
+
 def next_forecast(candles: pd.DataFrame, features: pd.DataFrame, minutes: int):
+    """Forecast the next available full candle, skipping the already-forming candle."""
+    direction, strength = directional_signal(candles, features)
     step = pd.Timedelta(minutes=minutes)
-    score = features.up_score - features.down_score
-    direction = pd.Series(np.sign(score).fillna(0).astype(int), index=candles.index)
-    # Forecast made from bar i; target is bar i+2 (i+1 is already forming).
     target_open = candles.Open.shift(-2)
     target_close = candles.Close.shift(-2)
     times = pd.Series(candles.index, index=candles.index)
     contiguous = (times.shift(-1) == times + step) & (times.shift(-2) == times + 2 * step)
     move = target_close - target_open
     eligible = contiguous & direction.ne(0) & move.notna()
-    # Final 20% only; fixed rule, no parameter selection on test data.
     split = int(len(candles) * 0.8)
     test = eligible & (np.arange(len(candles)) >= split)
     signed = move[test] * direction[test]
     wins = int((signed > 0).sum())
     losses = int((signed < 0).sum())
     draws = int((signed == 0).sum())
-    return direction, wins, losses, draws
+    return direction, strength, wins, losses, draws
 
 
 # ------------------------------ Backtesting -------------------------------
@@ -544,15 +689,33 @@ page = button_picker("page", ["Signal", "Backtest", "Best Pairs"], "Signal", 3)
 section("SELECT FOREX PAIR")
 pair = button_picker("pair", PAIRS, "EUR/USD", 3)
 
-# Separate optional selector: the existing forex button grid remains unchanged.
+with st.sidebar:
+    st.markdown("### Settings")
+    feed_choice = st.radio(
+        "Live price source",
+        ["PyQuotex · Quotex connection", "OTCFeed · external OTC source", "Yahoo · spot reference only"],
+        index=0,
+        help="PyQuotex reads Quotex candles through an unofficial community library. Yahoo prices are not Quotex prices.",
+    )
+    payout = st.slider("Backtest payout assumption (%)", 50, 95, 80, 1)
+    auto_update = st.toggle("Auto refresh signals", value=True)
+    refresh_seconds = st.select_slider("Refresh interval", options=[30, 45, 60], value=30)
+    st.divider()
+    st.caption("Signals use completed candles and are not win probabilities. No broker orders are placed.")
+    st.caption("PyQuotex is unofficial. Keep account mode on PRACTICE/demo and compare candles with the Quotex chart.")
+
+# The OTC selector remains separate from the 21 normal-pair buttons.
 section("QUOTEX OTC PAIR · OPTIONAL")
 otc_api_key = read_otc_api_key()
-try:
-    otc_symbol_rows = fetch_otc_symbols(otc_api_key)
-    otc_symbols_error = ""
-except Exception as symbol_error:
-    otc_symbol_rows = [{"symbol": s, "name": s.replace("_otc", " (OTC)"), "status": "PREVIEW", "live": False, "payout": None} for s in OTC_PREVIEW]
-    otc_symbols_error = str(symbol_error)
+otc_symbols_error = ""
+if feed_choice.startswith("OTCFeed"):
+    try:
+        otc_symbol_rows = fetch_otc_symbols(otc_api_key)
+    except Exception as symbol_error:
+        otc_symbol_rows = [{"symbol": s, "name": s.replace("_otc", " (OTC)"), "status": "CHECK", "live": False, "payout": None} for s in OTC_PREVIEW]
+        otc_symbols_error = str(symbol_error)
+else:
+    otc_symbol_rows = [{"symbol": s, "name": s.replace("_otc", " (OTC)"), "status": "CHECK ON QUOTEX", "live": False, "payout": None} for s in OTC_PREVIEW]
 otc_symbol_map = {row["symbol"]: row for row in otc_symbol_rows}
 OTC_NONE = "— Use the Forex pair buttons above —"
 otc_choice = st.selectbox(
@@ -567,35 +730,48 @@ otc_choice = st.selectbox(
 otc_symbol = None if otc_choice == OTC_NONE else otc_choice
 active_pair = otc_symbol or pair
 if otc_symbols_error:
-    st.caption("OTC symbol list fallback is shown; live symbol discovery did not complete: " + otc_symbols_error[:160])
-if otc_symbol and not otc_api_key:
-    st.warning("OTC pair selected, but its candle feed needs an OTCFeed API key. Add it in Streamlit Cloud Secrets; do not paste the key into chat.")
+    st.caption("OTC symbol discovery unavailable; showing pair names to check on your broker: " + otc_symbols_error[:120])
+if feed_choice.startswith("OTCFeed") and otc_symbol and not otc_api_key:
+    st.warning("OTCFeed needs its own API key. For PyQuotex, change the Live price source in the sidebar.")
 
 section("EXPIRY · MINUTES")
 minutes = button_picker("expiry", EXPIRIES, 1, 4)
-section("STRATEGY")
-strategy = button_picker("strategy", STRATEGIES, "Smart", 3)
+if page == "Signal":
+    strategy = st.session_state.get("strategy", "Smart")
+else:
+    section("STRATEGY · FOR BACKTEST / SCANNER")
+    strategy = button_picker("strategy", STRATEGIES, "Smart", 3)
 
-with st.sidebar:
-    st.markdown("### Settings")
-    payout = st.slider("Quotex payout assumption (%)", 50, 95, 80, 1)
-    auto_update = st.toggle("Auto refresh", value=True)
-    refresh_seconds = st.select_slider("Refresh interval", options=[10, 15, 20, 30, 60], value=15)
-    st.divider()
-    st.caption("Yahoo is a spot-FX reference feed, not Quotex's official quote stream. OTC prices are not covered by Yahoo.")
-    st.caption("No trades are placed. Directional score is not a probability of winning.")
-
-if auto_update and st_autorefresh is not None and page == "Signal" and not otc_symbol:
+if auto_update and st_autorefresh is not None and page == "Signal":
     st_autorefresh(interval=refresh_seconds * 1000, key="signal_auto_refresh")
-elif auto_update and st_autorefresh is None and page == "Signal" and not otc_symbol:
-    st.sidebar.info("Install streamlit-autorefresh to enable automatic refresh. Manual refresh remains available.")
-elif page == "Signal" and otc_symbol:
-    st.sidebar.info("OTCFeed mode uses manual refresh to protect API quota. The free API key has daily request and pair limits.")
+elif auto_update and st_autorefresh is None and page == "Signal":
+    st.sidebar.info("Install streamlit-autorefresh to enable automatic updates; manual refresh is still available.")
 
 
 def get_live_data(selected_pair: str, selected_minutes: int, selected_otc: str | None = None):
     now = pd.Timestamp.now(tz="UTC")
-    if selected_otc:
+    if feed_choice.startswith("PyQuotex"):
+        email, password = read_pyquotex_credentials()
+        if not email or not password:
+            raise RuntimeError(
+                "PyQuotex login is not configured. Add [pyquotex] email and password in Streamlit Cloud → App settings → Secrets. Do not send credentials in chat."
+            )
+        asset = selected_otc or selected_pair.replace("/", "")
+        period_seconds = selected_minutes * 60
+        raw = fetch_pyquotex_candles(email, password, asset, period_seconds)
+        candles = raw[raw.index + pd.Timedelta(seconds=period_seconds) <= now]
+        if candles.empty:
+            raise ValueError("PyQuotex has not returned a fully closed candle for this pair/timeframe yet.")
+        if len(candles) < 60:
+            raise ValueError(f"PyQuotex returned only {len(candles)} complete {selected_minutes}-minute candles; at least 60 are required.")
+        source_age = max(0.0, (now - (candles.index[-1] + pd.Timedelta(seconds=period_seconds))).total_seconds())
+        meta = {"source": f"PyQuotex · Quotex connection · completed {selected_minutes}-minute candles", "asset": asset}
+        return raw, candles, candles, source_age, meta
+
+    if feed_choice.startswith("OTCFeed") and not selected_otc:
+        raise ValueError("Choose an OTC pair from the dropdown above to use OTCFeed.")
+
+    if feed_choice.startswith("OTCFeed") and selected_otc:
         payload = fetch_otc_candles(selected_otc, "5s", 5000, otc_api_key)
         five_second_data = otc_payload_to_frame(payload)
         minute_data = aggregate_otc_5s_to_1m(five_second_data)
@@ -615,6 +791,8 @@ def get_live_data(selected_pair: str, selected_minutes: int, selected_otc: str |
         }
         return five_second_data, closed, candles, source_age, meta
 
+    if selected_otc:
+        raise ValueError("Yahoo is spot FX only and cannot provide Quotex OTC candles. Change Live price source to PyQuotex or OTCFeed.")
     raw = fetch_spot(selected_pair)
     closed = closed_minutes(raw, now)
     if closed.empty:
@@ -632,6 +810,7 @@ if page == "Signal":
         if st.button("↻ Refresh now", type="primary", use_container_width=True):
             fetch_spot.clear()
             fetch_otc_candles.clear()
+            fetch_pyquotex_candles.clear()
             st.rerun()
     with b:
         st.markdown('<div class="muted">Latest closed-candle reading · no prediction guarantee</div>', unsafe_allow_html=True)
@@ -639,22 +818,29 @@ if page == "Signal":
     try:
         raw, minute_data, c, age, feed_meta = get_live_data(pair, minutes, otc_symbol)
         signal_table, features = build_signals(c, minutes)
-        direction, wins, losses, draws = next_forecast(c, features, minutes)
+        direction, strength_series, wins, losses, draws = next_forecast(c, features, minutes)
         step = pd.Timedelta(minutes=minutes)
         target = c.index[-1] + 2 * step
         now = pd.Timestamp.now(tz="UTC")
         stale = age > 90 or not (target - step <= now < target)
         d = int(direction.iloc[-1])
-        word = {1: "UP", -1: "DOWN", 0: "NO EDGE"}[d] if not stale else "STALE"
-        color = {"UP": "#35dfaa", "DOWN": "#ff667e"}.get(word, "#f5d078")
+        word = {1: "UP · CALL", -1: "DOWN · PUT", 0: "WAIT"}[d] if not stale else "STALE · NO TRADE"
+        color = {"UP · CALL": "#35dfaa", "DOWN · PUT": "#ff667e"}.get(word, "#f5d078")
+        strength_now = int(strength_series.iloc[-1]) if len(strength_series) else 0
         st.markdown(
-            f'<div class="hero"><div class="muted">{active_pair} · NEXT FULL {minutes} MIN CANDLE</div>'
+            f'<div class="muted">{active_pair} · NEXT CANDLE SIGNAL · {minutes} MIN</div>'
             f'<div class="hero-word" style="color:{color}">{word}</div>'
-            f'<div class="muted">Forecast only · not a guaranteed trade</div>'
-            f'<div>Starts {target.tz_convert(TZ):%H:%M:%S} PKT</div>'
-            f'<div>Ends {(target + step).tz_convert(TZ):%H:%M:%S} PKT</div></div>',
+            f'<div class="muted">Signal strength: {strength_now}/100 · indicator agreement, not win probability</div>'
+            f'<div>Entry window starts {target.tz_convert(TZ):%H:%M:%S} PKT</div>'
+            f'<div>Expiry ends {(target + step).tz_convert(TZ):%H:%M:%S} PKT</div></div>',
             unsafe_allow_html=True)
-        st.caption("Forecast: target candle close vs its own open. The currently forming candle is skipped. A new forecast may change until the target starts.")
+        if feed_choice.startswith("PyQuotex"):
+            st.success("Price source: Quotex connection via PyQuotex. Direction is calculated from completed candles; test on PRACTICE/demo first.")
+        elif feed_choice.startswith("OTCFeed") and otc_symbol:
+            st.warning("Price source: independent OTCFeed archive, not the broker's own live chart. Verify candle prices against Quotex before using any signal.")
+        else:
+            st.error("REFERENCE ONLY: Yahoo is spot-FX, not Quotex or OTC. Do not use this CALL/PUT direction as a Quotex trade signal.")
+        st.caption("WAIT means the trend, higher timeframe, momentum and candle direction are not aligned strongly enough. This filter intentionally skips uncertain setups.")
         if stale:
             st.warning("Feed is stale or target timing is unavailable. Do not use this forecast.")
         st.markdown("### Historical next-candle check")
@@ -668,12 +854,14 @@ if page == "Signal":
                    f"95% Wilson interval: {lo:.1f}–{hi:.1f}% (approximate; serial dependence not accounted for).")
         if n < 100:
             st.warning("Small test sample. Accuracy is not reliable.")
-        if feed_meta:
+        if feed_meta and "five_second_bars" in feed_meta:
             payout_text = f" · current payout {feed_meta['payout']}%" if feed_meta.get("payout") is not None else ""
             st.caption(
                 f"Source: {feed_meta['source']} · {feed_meta['five_second_bars']:,} completed 5-second candles "
                 f"· last 5s candle {feed_meta['last_5s'].tz_convert(TZ):%H:%M:%S} PKT · provider status {feed_meta['status']}" + payout_text
             )
+        elif feed_meta:
+            st.caption(f"Source: {feed_meta.get('source', 'Unknown')} · asset: {feed_meta.get('asset', active_pair)}")
         st.caption("Fixed indicator-score rule, not a trained probability. No spread, payout, latency or broker quote differences included. "
                    "Yahoo spot data is not Quotex data, especially OTC. This is not proof of a profitable edge.")
         st.markdown("### Latest closed-candle indicators")
@@ -682,20 +870,25 @@ if page == "Signal":
         m2.metric("RSI 14", f"{features.rsi.iloc[-1]:.1f}")
         m3.metric("Feed age (s)", f"{age:.0f}")
         show_chart(c, features)
-        if feed_meta:
-            st.caption("OTCFeed is an independent Quotex OTC data service, not Quotex itself. Compare the selected pair/time candle with your Quotex chart; any difference invalidates the test.")
+        if feed_choice.startswith("PyQuotex"):
+            st.caption("PyQuotex is an unofficial community integration; it may break when Quotex changes its platform. It only reads prices here; no orders are placed.")
+        elif feed_choice.startswith("OTCFeed") and otc_symbol:
+            st.caption("OTCFeed is an independent data service, not Quotex itself. If its candles differ from your Quotex chart, disregard the signal.")
         else:
-            st.caption("Data source: Yahoo Finance spot FX. This is not Quotex's own quote feed and does not support OTC pairs. Check the broker chart before considering any decision.")
+            st.caption("Yahoo Finance spot FX is not Quotex's own quote feed and does not support OTC pricing. Do not use this as a Quotex entry signal.")
     except Exception as exc:
         st.error(f"Feed or calculation issue: {exc}")
-        st.info("Try Refresh now, or use the Backtest page with a 1-minute CSV from the exact market data you want to evaluate.")
+        if feed_choice.startswith("PyQuotex"):
+            st.info("In Streamlit Cloud, open App settings → Secrets and add [pyquotex] with email and password. Keep them private. PyQuotex requires Python 3.12+.")
+        else:
+            st.info("Try Refresh now, or switch to PyQuotex for Quotex candles. Yahoo spot data cannot validate Quotex/OTC trades.")
 
 elif page == "Backtest":
     st.markdown("### Test the strategy on historical candles")
     st.caption("The app enters at the next candle open and checks that candle's close. Test segment is chronological and is not used to tune the strategy.")
     source = st.radio(
         "Historical data source",
-        ["Yahoo spot FX (last 7 days)", "OTCFeed Quotex OTC (1-minute historical candles)", "Upload 1-minute CSV from your data source"],
+        ["Yahoo spot FX (reference only, last 7 days)", "OTCFeed OTC (1-minute historical candles)", "Upload 1-minute CSV from your data source"],
         horizontal=False,
     )
     uploaded = None
@@ -806,4 +999,4 @@ else:  # Best Pairs scanner
         st.download_button("Download scanner CSV", result.to_csv(index=False), file_name="ahmed_trader_pair_scan.csv", mime="text/csv")
 
 st.divider()
-st.caption("No broker orders are placed. Indicator agreement is not a probability of winning. Yahoo Finance is only spot-FX reference data; the separate OTC dropdown uses OTCFeed's independent Quotex-specific quote archive and must be compared with the broker chart.")
+st.caption("No broker orders are placed. Signals are rule-based directional filters, not probabilities or guarantees. PyQuotex is unofficial and should be tested on demo. Yahoo data is not Quotex pricing.")
