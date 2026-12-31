@@ -24,7 +24,7 @@ except Exception:  # graceful fallback if the optional refresh package is unavai
     st_autorefresh = None
 
 # ---------------------------- Page and styling ----------------------------
-st.set_page_config(page_title="Ahmed AI Trader V7", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Ahmed AI Trader V10", page_icon="📈", layout="wide")
 TZ = "Asia/Karachi"
 PAIRS = "AUD/CAD AUD/JPY AUD/USD CAD/JPY CHF/JPY EUR/AUD EUR/CAD EUR/CHF EUR/GBP EUR/JPY EUR/USD GBP/AUD GBP/CAD GBP/CHF GBP/JPY GBP/USD NZD/JPY NZD/USD USD/CAD USD/CHF USD/JPY".split()
 EXPIRIES = [1, 2, 3, 5]
@@ -50,7 +50,7 @@ st.markdown("""
 @media(max-width:650px) { .block-container{padding-left:.65rem;padding-right:.65rem}.panel,.hero{padding:12px}.subbrand{font-size:10px} }
 </style>
 <div class="brand">AHMED AI TRADER</div>
-<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V7</div>
+<div class="subbrand">SMART MARKET ANALYSIS · STRATEGY TESTING · V10</div>
 """, unsafe_allow_html=True)
 
 # ------------------------------- UI helpers -------------------------------
@@ -771,8 +771,8 @@ elif page == "Backtest":
             st.error(f"Backtest could not run: {exc}")
 
 elif page == "Forex Live":
-    st.markdown("### Forex Live · 1-minute forecast")
-    st.caption("Separate spot-FX section. Uses the Forex pair buttons above, not the OTC dropdown. Yahoo reference prices are not Quotex prices.")
+    st.markdown("### Forex Live · SMC / Price Action")
+    st.caption("Spot Forex only · Yahoo reference feed, not Quotex or OTC. Direction is a heuristic, not a guaranteed prediction.")
     if auto_update and st_autorefresh is not None:
         st_autorefresh(interval=refresh_seconds * 1000, key="forex_live_refresh")
     if st.button("Refresh Forex now", key="forex_live_refresh_button"):
@@ -787,46 +787,90 @@ elif page == "Forex Live":
         last_end = closed.index[-1] + pd.Timedelta(minutes=1)
         age = (now - last_end).total_seconds()
         target = now.floor("min") + pd.Timedelta(minutes=1)
-        # Require the latest expected closed candle, not merely a recent cached bar.
         fresh = last_end == now.floor("min") and 0 <= age < 60
         f = indicator_frame(closed, 1)
         last = f.iloc[-1]
         x = closed.Close
-        # Transparent directional estimate using closed candles only. No probability claim.
-        momentum = float(x.iloc[-1] - x.iloc[-4])
-        ema_delta = float(last.ema9 - last.ema21)
-        macd = float(last.macd_hist)
+        # Confirm swing points with two completed candles on each side.
+        h, l = closed.High, closed.Low
+        swing_hi = (h == h.rolling(5, center=True).max()).fillna(False)
+        swing_lo = (l == l.rolling(5, center=True).min()).fillna(False)
+        highs = closed.loc[swing_hi, "High"].tail(3)
+        lows = closed.loc[swing_lo, "Low"].tail(3)
+        price = float(x.iloc[-1])
+        atr = float(last.atr)
+        votes = []
+        def vote(name, value, weight=1):
+            votes.append((name, int(np.sign(value)) if np.isfinite(value) else 0, weight))
+        vote("EMA 9 / 21", last.ema9 - last.ema21, 2)
+        vote("EMA 21 / 50", last.ema21 - last.ema50, 1)
+        vote("3-candle momentum", price - float(x.iloc[-4]), 2)
+        vote("MACD histogram", last.macd_hist, 1)
+        vote("Last candle body", price - float(closed.Open.iloc[-1]), 1)
+        structure = 0
+        if len(highs) >= 2 and len(lows) >= 2:
+            if highs.iloc[-1] > highs.iloc[-2] and lows.iloc[-1] > lows.iloc[-2]:
+                structure = 1
+            elif highs.iloc[-1] < highs.iloc[-2] and lows.iloc[-1] < lows.iloc[-2]:
+                structure = -1
+        vote("Swing structure (HH/HL or LH/LL)", structure, 3)
+        # Order block proxy: last opposite candle before a close beyond the
+        # previous 20-bar range. This is an explicit heuristic, not institutional flow.
+        blocks = []
+        for i in range(max(21, len(closed)-80), len(closed)):
+            prev = closed.iloc[i-20:i]
+            row = closed.iloc[i]
+            side = 1 if row.Close > prev.High.max() else -1 if row.Close < prev.Low.min() else 0
+            if side:
+                opposite = prev[prev.Close < prev.Open] if side == 1 else prev[prev.Close > prev.Open]
+                if not opposite.empty:
+                    ob = opposite.iloc[-1]
+                    blocks.append((side, float(ob.Low), float(ob.High), closed.index[i]))
+        block = blocks[-1] if blocks else None
+        ob_vote = 0
+        if block:
+            side, bottom, top, stamp = block
+            # Only use a zone if it has not been invalidated by a subsequent close.
+            after = closed.loc[closed.index > stamp, "Close"]
+            valid = not ((after < bottom).any() if side == 1 else (after > top).any())
+            if valid and bottom <= price <= top:
+                ob_vote = side
+        vote("Order-block retest (heuristic)", ob_vote, 2)
+        score = sum(v*w for _, v, w in votes)
+        direction = "UP" if score > 0 else "DOWN" if score < 0 else "BALANCED"
         if not fresh:
             direction = "STALE · NO SIGNAL"
-        elif not all(np.isfinite(v) for v in (momentum, ema_delta, macd)):
-            direction = "NO DATA"
-        elif momentum > 0 and ema_delta > 0 and macd > 0:
-            direction = "UP"
-        elif momentum < 0 and ema_delta < 0 and macd < 0:
-            direction = "DOWN"
-        else:
-            direction = "MIXED · NO SIGNAL"
-        color = {"UP": "#35dfaa", "DOWN": "#ff667e"}.get(direction, "#f5d078")
+        strength = "Stronger agreement" if abs(score) >= 7 else "Weak / mixed agreement"
+        color = "#35dfaa" if direction == "UP" else "#ff667e" if direction == "DOWN" else "#f5d078"
         st.markdown(
-            f'<div class="hero"><div class="muted">{pair} · NEXT FULL 1M CANDLE</div>'
+            f'<div class="hero"><div class="muted">{pair} · NEXT FULL 1M CANDLE · ESTIMATE</div>'
             f'<div class="hero-word" style="color:{color}">{direction}</div>'
+            f'<div>{strength} · score {score:+d} (not win probability)</div>'
             f'<div>Starts {target.tz_convert(TZ):%H:%M:%S} PKT</div>'
             f'<div>Ends {(target + pd.Timedelta(minutes=1)).tz_convert(TZ):%H:%M:%S} PKT</div></div>',
             unsafe_allow_html=True)
-        st.caption("Estimate for the next full minute, not the currently forming candle. Direction compares that candle's close with its open. Not a guaranteed trade.")
+        if not fresh:
+            st.warning("Latest expected minute candle is missing. No usable signal; the market may be closed or feed delayed.")
+        st.caption("Forecast compares the next full candle's close to its own open. The current forming candle is excluded. Even strong agreement can be wrong.")
         a, b, c1 = st.columns(3)
-        a.metric("Last closed price", f"{x.iloc[-1]:.5f}")
-        b.metric("3-candle move", f"{momentum:+.5f}")
+        a.metric("Last closed price", f"{price:.5f}")
+        b.metric("3-candle move", f"{price-float(x.iloc[-4]):+.5f}")
         c1.metric("Feed age (s)", f"{age:.0f}")
-        st.caption(f"Last candle closed {last_end.tz_convert(TZ):%H:%M:%S} PKT · Source: Yahoo spot FX")
-        st.write("Confirmation checks", {"EMA 9 vs 21": "UP" if ema_delta > 0 else "DOWN" if ema_delta < 0 else "FLAT",
-                 "3-candle momentum": "UP" if momentum > 0 else "DOWN" if momentum < 0 else "FLAT",
-                 "MACD histogram": "UP" if macd > 0 else "DOWN" if macd < 0 else "FLAT"})
+        st.caption(f"Last candle closed {last_end.tz_convert(TZ):%H:%M:%S} PKT · Yahoo spot FX reference")
+        st.markdown("### SMC & price action breakdown")
+        st.dataframe(pd.DataFrame([{"Check": name, "Reading": "Bullish" if v > 0 else "Bearish" if v < 0 else "Neutral", "Weight": w} for name,v,w in votes]), hide_index=True, use_container_width=True)
+        if not highs.empty and not lows.empty:
+            st.write(f"Last confirmed swing high: {highs.iloc[-1]:.5f} · swing low: {lows.iloc[-1]:.5f}")
+        if block:
+            side, bottom, top, stamp = block
+            st.write(f"Last {'bullish' if side == 1 else 'bearish'} order-block candidate: {bottom:.5f} – {top:.5f} · {'valid' if valid else 'invalidated'} · {'in zone' if ob_vote else 'not a valid retest'}")
+        else:
+            st.write("No order-block candidate found in the recent window.")
         show_chart(closed, f)
-        st.warning("Live reference data can lag or differ from your broker. This estimate can be wrong; test on demo first. No orders are placed.")
+        st.warning("SMC zones are algorithmic approximations. Feed may lag or differ from your broker. Demo-test first; no orders are placed.")
     except Exception as exc:
         st.error(f"Forex data unavailable: {exc}")
-        st.info("No forecast is shown without fresh data. Try refreshing later.")
+        st.info("No forecast can be calculated without price data. Refresh later.")
 
 else:  # Best Pairs scanner
     st.markdown("### Live directional scanner")
